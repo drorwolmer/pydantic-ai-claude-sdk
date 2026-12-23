@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 from anthropic.types.beta import BetaUsage
-from claude_agent_sdk import RateLimitInfo, ResultMessage
+from claude_agent_sdk import RateLimitInfo, ResultMessage, SystemMessage
 from pydantic import ValidationError
 from pydantic_ai._model_errors import http_status_category
 from pydantic_ai.exceptions import (
@@ -122,6 +122,20 @@ def api_error(model_name: str, detail: str, status: int | None = None) -> ModelA
     if _NO_LOGIN.search(detail):
         return ModelAuthenticationError(model_name, f"Claude Code: {detail}. {_LOGIN_HINT}")
     return ModelAPIError(model_name, f"Claude Code: {detail}")
+
+
+def login_refused(model_name: str, msg: SystemMessage) -> ModelAPIError | None:
+    """The API (or a proxy) refusing the login or key for the second time. The CLI goes on
+    retrying a 401 like an outage, ten times, silent for minutes; its first retry is left to
+    it, as a login that had expired is refreshed by then."""
+    data = msg.data
+    if msg.subtype != "api_retry" or data.get("error_status") not in (401, 403):
+        return None
+    if data.get("attempt", 0) < 2:
+        return None
+    status = int(data["error_status"])
+    detail = f"API Error: {status} {data.get('error') or 'refused'}"
+    return api_error(model_name, detail, status)
 
 
 def rate_limited(model_name: str, info: RateLimitInfo) -> ModelHTTPError | None:

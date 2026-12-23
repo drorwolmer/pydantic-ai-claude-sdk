@@ -25,10 +25,18 @@ that stops after the model's first turn:
   only those: Claude Code's own tools (Bash, Read, ...), `CLAUDE.md` files and settings are off.
 - A hook denies every tool call and `max_turns=1` ends the run, so the calls come back to
   pydantic-ai, which runs them and sends the results on the next request.
-- Earlier turns go to the CLI as a resumable session transcript, so tool calls and results reach
+- Earlier turns go to the CLI as messages over the SDK, so tool calls and results reach
   the model as real `tool_use` / `tool_result` blocks. The CLI's own saved session is resumed
   where possible, so the prompt cache hits from one request to the next.
 - Nothing is left behind in `~/.claude/projects`.
+
+## Whose subscription
+
+For your own use. Anthropic lets you sign in to Claude Code with your own subscription; it doesn't
+let a developer offer subscription login in a product, or send other people's requests through a
+subscription ([pydantic-ai's docs](https://pydantic.dev/docs/ai/models/claude-agent/) say the same
+of its `claude-agent` provider). An app that serves other people needs an API key:
+`ClaudeCodeProvider(subscription=False)`, or pydantic-ai's own `anthropic` provider.
 
 ## Requirements
 
@@ -95,6 +103,14 @@ model = ClaudeCodeModel("sonnet", provider=provider)
 
 - **Unattended or parallel runs:** use `oauth_token` (or `CLAUDE_CODE_OAUTH_TOKEN`). Many
   processes refreshing one keychain login near its expiry can race.
+- **Read-only containers:** where home can't be written, the CLI's files go to a temporary
+  directory (so `/tmp` must be writable), and the login must come from `oauth_token`.
+- **Prompts are sent as written:** the CLI doesn't expand `@/path` or run slash commands in them.
+  With your own `cli_path`, use Claude Code 2.1.248 or later: an older one ignores this, and a
+  prompt could then read the machine's files.
+- **What the CLI adds to a request:** the account's email address, the working directory, platform
+  and date. `NativeOutput`'s schema goes on its command line, which other users of the machine can
+  see: keep secrets out of it.
 - **`subscription=False`** leaves `ANTHROPIC_API_KEY` in place, so the CLI bills the API.
 
 ### Through a LiteLLM proxy
@@ -127,7 +143,8 @@ from pydantic_ai_claude_sdk import ClaudeCodeModelSettings
 
 settings = ClaudeCodeModelSettings(
     max_tokens=1000,
-    timeout=120,  # seconds, the whole CLI run (ModelTimeoutError)
+    timeout=120,  # seconds, the whole CLI run, not the wait for a slot (ModelTimeoutError)
+    parallel_tool_calls=False,  # one tool call per response
     thinking="high",  # True/False or a level -> Claude Code thinking + effort
     thinking_summary=True,  # False: it thinks, but its text isn't returned
     stop_sequences=["END"],
@@ -167,13 +184,18 @@ and the account's email. Turn it off when your agent should see them.
 | Typed output (tool output) | The default `output_type=MyModel` |
 | `NativeOutput` | Through Claude Code's `--json-schema` |
 | Message history | Earlier tool calls and results replayed as real blocks; history from other Anthropic models works |
-| Prompt caching | On by default and carried across requests; `cache=False` turns it off |
+| Prompt caching | On by default and carried across requests, for 5 minutes; `cache="1h"` keeps it an hour (better for a person who answers slowly; writes cost more), `cache=False` turns it off |
 | Images, PDFs, text files | In prompts and in tool returns |
 | Thinking | `thinking=` levels mapped like pydantic-ai's Anthropic model; signed thinking replayed in history; `thinking=False` really disables it; `thinking_summary` shows or hides its text |
 | `max_tokens`, `timeout`, `stop_sequences`, `extra_headers`, `extra_body`, `max_retries` | Mapped to the CLI's env or request body |
+| Web search | `WebSearch()`: Anthropic's own, run inside the model call, with citations, domain filters, `max_uses` and `user_location` |
+| MCP servers | `MCPToolset`, a gateway's combined `/mcp` too, also with `ToolSearch`. Give it `max_retries=3`: a refused or failed call counts as a retry, and the default of 1 ends the run on the second |
+| `parallel_tool_calls=False` | One tool call per response |
 | `tool_choice` | `"none"`, `"auto"` and a list of names narrow the tools offered |
 | Usage and cost | Tokens, cache reads and writes, thinking tokens; cost at Anthropic's API list price (the subscription itself bills nothing) |
-| Errors | Rate limits, overload, auth, context length and timeouts raise pydantic-ai's usual exceptions, so `FallbackModel` and retries work |
+| Temporal | A model named by id can be made inside a sandboxed workflow; requests run in activities |
+| `ALLOW_MODEL_REQUESTS = False` | Refuses to call Claude, as other models do |
+| Errors | A refused login or key fails within seconds. Rate limits, overload, auth, context length and timeouts raise pydantic-ai's usual exceptions, so `FallbackModel` and retries work |
 | `count_tokens` | Exact, but it runs the request's input (no free count endpoint on a subscription) |
 | Concurrency | Many agents in one process, capped by `max_concurrency` |
 | `UsageLimits`, `FallbackModel`, `ToolSearch` (local), instrumentation | As with any model |
@@ -183,8 +205,10 @@ and the account's email. Turn it off when your agent should see them.
 | Feature | What happens |
 |---|---|
 | Forcing a tool call (`tool_choice="required"` or one named tool) | Raises `UserError`: Claude Code can't force a call. An output tool the agent needs is still offered, with an instruction to answer through a tool |
-| `temperature`, `top_p`, `top_k`, `seed`, penalties, `logit_bias`, `parallel_tool_calls`, `service_tier` | Ignored (Claude Code exposes none of them) |
-| Native (provider-run) tools: web search, web fetch, code execution, ... | `UserError: Native tool(s) [...] not supported`. Use your own tools, or `NativeOrLocalTool` with a local fallback |
+| `temperature`, `top_p`, `top_k` | Current Claude models refuse them: ignored with a warning. Sent to the older ones that take them (with thinking off, unless you ask for it) |
+| `seed`, penalties, `logit_bias`, `service_tier` | Ignored (Claude Code exposes none of them) |
+| Confidence scores (decision and classifier models) | Claude returns none |
+| Other native (provider-run) tools: web fetch, code execution, ... | `UserError: Native tool(s) [...] not supported`. Use your own tools, or `NativeOrLocalTool` with a local fallback |
 | Audio and video input | `UserError`: only text, images, PDFs and text files |
 | Thinking from other vendors in the history | Dropped (its signature means nothing to Anthropic's API) |
 | A free `count_tokens` | Costs the request's input tokens |

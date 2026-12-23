@@ -5,6 +5,7 @@ after max_tokens, early closes, and the AnthropicModel rules for thinking and er
 import asyncio
 import json
 import time
+import warnings
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -40,7 +41,7 @@ from pydantic_ai.tools import ToolDefinition
 
 import pydantic_ai_claude_sdk as claude_code
 from pydantic_ai_claude_sdk import ClaudeCodeModel, ClaudeCodeProvider
-from pydantic_ai_claude_sdk._mapping import ENDED, PREFIX, STRUCTURED_OUTPUT
+from pydantic_ai_claude_sdk._mapping import PREFIX, STRUCTURED_OUTPUT
 from pydantic_ai_claude_sdk._sessions import SessionStore
 from test_claude_code import FakeClaudeCode, _model, _result, fresh_sessions  # noqa: F401
 
@@ -329,13 +330,11 @@ def test_the_cli_makes_no_side_calls(fake: FakeClaudeCode, tmp_path: Path) -> No
     assert fake.calls[0]["options"].env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
 
 
-def test_a_session_ending_on_tool_results_says_its_turn_ended(
+def test_without_a_saved_session_the_history_is_sent_as_messages(
     fake: FakeClaudeCode, tmp_path: Path, sessions: SessionStore
 ) -> None:
-    """Ending on a user turn, the CLI took it for an interrupted one and inserted an assistant
-    "No response requested.": the model apologised for it, and each request's cached prefix
-    broke there. The CLI's own entry after a max_turns stop, last, makes the turn one that ended."""
-    sessions.limit = 0  # no saved session to resume: the transcript is rebuilt
+    """Not as a session file of ours: that format is the CLI's own, and changes with it."""
+    sessions.limit = 0
     fake.responses = [
         [ToolUseBlock(id="t1", name=PREFIX + "find_city", input={"landmark": "Colosseum"})],
         [TextBlock("Rome")],
@@ -346,13 +345,12 @@ def test_a_session_ending_on_tool_results_says_its_turn_ended(
     def find_city(landmark: str) -> str:
         return "Rome"
 
-    asyncio.run(agent.run("where?"))
-    *entries, ended = fake.calls[1]["transcript"]
-    assert entries[-1]["message"]["content"][0]["type"] == "tool_result"
-    assert ended["type"] == "attachment"
-    assert ended["attachment"] == ENDED
-    assert ended["parentUuid"] == entries[-1]["uuid"]
-    assert fake.calls[0]["system"] == fake.calls[1]["system"]  # cached across the run
+    assert asyncio.run(agent.run("where?")).output == "Rome"
+    first, second = fake.calls
+    assert second["resume"] is None
+    assert [e["type"] for e in second["transcript"]] == ["user", "assistant", "user"]
+    assert [b["type"] for b in second["prompt"]] == ["tool_result"]  # and no CONTINUE
+    assert first["system"] == second["system"]  # cached across the run
 
 
 @pytest.mark.parametrize(("name", "off"), [("haiku", "disabled"), ("sonnet", "between_tools")])
@@ -371,7 +369,7 @@ def test_thinking_off_goes_in_the_request_body(
 def test_a_per_request_config_dir_holds_the_session(fake: FakeClaudeCode, tmp_path: Path) -> None:
     """The session file went to the provider's config dir; the CLI looked in the request's:
     "No conversation found with session ID"."""
-    fake.responses = [[TextBlock("again")]]
+    fake.responses = [[TextBlock("again")]] * 2
     other = tmp_path / "other-config"
     settings: Any = {"claude_code_env": {"CLAUDE_CONFIG_DIR": str(other)}}
     history: list[Any] = [
@@ -379,9 +377,10 @@ def test_a_per_request_config_dir_holds_the_session(fake: FakeClaudeCode, tmp_pa
         ModelResponse(parts=[TextPart("hello")]),
     ]
     agent = Agent(_model(tmp_path))
-    asyncio.run(agent.run("again", message_history=history, model_settings=settings))
-    assert fake.calls[0]["session_file"] is not None
-    assert other in fake.calls[0]["session_file"].parents
+    run = asyncio.run(agent.run("again", message_history=history, model_settings=settings))
+    asyncio.run(agent.run("again", message_history=run.all_messages(), model_settings=settings))
+    assert fake.calls[1]["session_file"] is not None
+    assert other in fake.calls[1]["session_file"].parents
 
 
 def test_extra_body_and_stop_sequences_reach_the_request(
@@ -644,11 +643,18 @@ _FORWARDED: dict[str, Any] = {
     "extra_headers": {"x-probe": "1"},
     "thinking": "low",
     "thinking_summary": True,
+    "parallel_tool_calls": False,
+    "temperature": 0.5,
+    "top_p": 0.9,
+    "top_k": 5,
     "cache": False,
     "tool_choice": "none",
 }
 # Enforced outside the request: by pydantic-ai, or by this model on the stream (timeout)
 _ELSEWHERE = {"request_timeout", "first_event_timeout", "framing_announcement", "timeout"}
+_ELSEWHERE |= {"citations"}  # web search always cites
+# Claude's current models refuse sampling settings; this one takes them
+_SAMPLING_MODEL = "claude-haiku-4-5"
 
 
 def _sent(call: dict[str, Any]) -> tuple[Any, ...]:
@@ -671,9 +677,9 @@ def test_every_setting_is_sent_or_declared(fake: FakeClaudeCode, tmp_path: Path)
     assert keys == set(_FORWARDED) | unsupported | _ELSEWHERE
     assert not set(_FORWARDED) & unsupported
 
-    def run(settings: Any) -> tuple[Any, ...]:
+    def run(settings: Any, name: str = "haiku") -> tuple[Any, ...]:
         fake.responses.append([TextBlock("hi")])  # the fake answers by call number
-        agent = Agent(_model(tmp_path))
+        agent = Agent(_model(tmp_path, name=name))
 
         @agent.tool_plain
         def find_city(landmark: str) -> str:
@@ -683,8 +689,15 @@ def test_every_setting_is_sent_or_declared(fake: FakeClaudeCode, tmp_path: Path)
         return _sent(fake.calls[-1])
 
     baseline = run(None)
+    sampling = {"temperature", "top_p", "top_k"}
     for key, value in _FORWARDED.items():
-        assert run({key: value}) != baseline, f"{key} changed nothing the CLI gets"
+        if key not in sampling:
+            assert run({key: value}) != baseline, f"{key} changed nothing the CLI gets"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # an older model's deprecation
+        baseline = run(None, _SAMPLING_MODEL)
+        for key in sampling:
+            assert run({key: _FORWARDED[key]}, _SAMPLING_MODEL) != baseline, key
 
 
 def test_a_streamed_tool_loop_runs_under_the_cap(fake: FakeClaudeCode, tmp_path: Path) -> None:

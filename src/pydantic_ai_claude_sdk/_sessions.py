@@ -1,7 +1,7 @@
 """Prompt caching across requests: a request resumes the CLI's own saved session of the request
-before it, not a transcript rebuilt from pydantic-ai's history.
+before it, instead of being sent pydantic-ai's history as messages.
 
-The CLI adds to each request what a rebuilt transcript doesn't have (its reminders, as rendered
+The CLI adds to each request what the history doesn't have (its reminders, as rendered
 attachments; a tail system message on 5.5 models; the prompt or CONTINUE), so the next request
 differed from the cached prefix right after the system prompt, and every request wrote the
 whole history to the cache again (a 5-request Haiku tool loop: 32k read / 38k written; resuming
@@ -15,8 +15,9 @@ the CLI's sessions, 61k read / 10k written).
 - a request whose history (all but its last request) is a stored key resumes a copy of that
   session under its own id (so concurrent branches never share a file), its denied tool
   results replaced by the real ones (the last request's);
-- otherwise (a first request, an edited history, another process) the rebuilt transcript, also
-  persisted: the next request hits.
+- otherwise (a first request, an edited history, another process) the history goes in as
+  messages (_mapping.frames), and that session is persisted: the next request hits. So a CLI
+  whose session files change only costs cache hits: this module then finds nothing to resume.
 
 The store keeps the last 64 sessions (they hold the whole conversation and the account email:
 a private temp dir, files 0600, deleted at exit). Never stored: count_tokens's runs (cut off),
@@ -42,7 +43,7 @@ from typing import Any
 
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse
 
-from pydantic_ai_claude_sdk._mapping import Block, ClaudeRequest, conversation, tool_id
+from pydantic_ai_claude_sdk._mapping import Block, conversation, tool_id
 
 _log = logging.getLogger(__name__)
 LIMIT = 64  # sessions kept; each holds its whole conversation
@@ -71,12 +72,12 @@ def key(messages: Sequence[ModelMessage]) -> str | None:
     return hashlib.sha256(data.encode()).hexdigest()
 
 
-def plan(messages: Sequence[ModelMessage], req: ClaudeRequest, *, store: bool) -> Plan:
+def plan(messages: Sequence[ModelMessage], *, store: bool) -> Plan:
     last = messages[-1]
     blocks = conversation([last])[1] if isinstance(last, ModelRequest) else []
     results = {b["tool_use_id"]: b for _, bs in blocks for b in bs if b["type"] == "tool_result"}
     return Plan(
-        id=req.transcript[0]["sessionId"] if req.transcript else str(uuid.uuid4()),
+        id=str(uuid.uuid4()),
         lookup=key(messages[:-1]),
         results=results,
         store=store,
@@ -134,7 +135,7 @@ class SessionStore:
         try:
             shutil.move(path, held)
             held.chmod(0o600)
-        except OSError as e:  # not kept: the next request rebuilds its transcript
+        except OSError as e:  # not kept: the next request sends its history
             _log.warning("Claude Code session not kept: %s", e)
             held.unlink(missing_ok=True)
             return

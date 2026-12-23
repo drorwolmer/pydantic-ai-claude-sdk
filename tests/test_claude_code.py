@@ -6,6 +6,7 @@ import contextlib
 import json
 import re
 import warnings
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -79,28 +80,22 @@ HISTORY = [
 ]
 
 
-def test_last_tool_results_go_in_the_transcript_not_the_prompt() -> None:
-    """Resuming, Claude Code marks a tool_use the transcript leaves unanswered as interrupted,
-    and the model calls the tool again (seen live: every call ran twice)."""
-    req = to_claude(HISTORY, instructions="Be terse.", cwd="/x", model="haiku")
-    last = req.transcript[-2]  # [-1]: the turn ended (ENDED)
-    assert last["type"] == "user"
-    assert last["message"]["content"] == [
+def test_a_history_is_sent_as_messages_ending_on_the_last_request() -> None:
+    req = to_claude(HISTORY, instructions="Be terse.", model="haiku")
+    assert req.system == "You are Felipe.\n\nBe terse."
+    assert [m["type"] for m in req.history] == ["user", "assistant", "user"]
+    # only the last is answered; the CLI drops the thinking of a response without a model
+    assert [m.get("shouldQuery") for m in req.history] == [False, None, None]
+    assert req.history[1]["message"]["model"] == "haiku"
+    assert req.history[-1]["message"]["content"] == [
         {"type": "tool_result", "tool_use_id": "t1", "content": "Rome", "is_error": False}
     ]
-    assert req.prompt == CONTINUE
+    assert req.prompt == CONTINUE  # for the CLI's own session, which has the results
 
 
-def test_transcript_is_a_chain_with_prefixed_tool_names() -> None:
-    req = to_claude(HISTORY, instructions="Be terse.", cwd="/x", model="haiku")
-    assert req.system == "You are Felipe.\n\nBe terse."
-    roles = [e["type"] for e in req.transcript[:-1]]
-    assert roles == ["user", "assistant", "user"]
-    assert [e["parentUuid"] for e in req.transcript] == [None] + [
-        e["uuid"] for e in req.transcript[:-1]
-    ]
-    assert len({e["sessionId"] for e in req.transcript}) == 1
-    use = req.transcript[1]["message"]["content"][1]
+def test_tool_names_are_prefixed_in_the_history() -> None:
+    req = to_claude(HISTORY, instructions=None, model="haiku")
+    use = req.history[1]["message"]["content"][1]
     assert use == {
         "type": "tool_use",
         "id": "t1",
@@ -109,11 +104,9 @@ def test_transcript_is_a_chain_with_prefixed_tool_names() -> None:
     }
 
 
-def test_a_first_request_is_a_fresh_session() -> None:
-    req = to_claude(
-        [ModelRequest(parts=[UserPromptPart("hi")])], instructions=None, cwd="/x", model="haiku"
-    )
-    assert req.transcript == []
+def test_a_first_request_has_no_history() -> None:
+    req = to_claude([ModelRequest(parts=[UserPromptPart("hi")])], instructions=None, model="haiku")
+    assert req.history == []
     assert req.prompt == "hi"
 
 
@@ -134,7 +127,7 @@ class FakeClaudeCode:
         tools = server["tools"] if server else []
         projects = Path(options.env["CLAUDE_CONFIG_DIR"]) / "projects"
         session = None
-        if options.resume:  # the transcript file must exist while Claude Code runs
+        if options.resume:  # the session file must exist while Claude Code runs
             session = next(projects.glob(f"*/{options.resume}.jsonl"), None)
         session_id = options.resume or options.extra_args.get("session-id")
         saved = None
@@ -158,10 +151,7 @@ class FakeClaudeCode:
             }
         )
         response = self.responses[len(self.calls) - 1]
-        n = len(self.calls)
-        if saved is not None and not isinstance(response, ResultMessage):
-            self._save(saved, session_id, prompt, response, n)
-        return self._run(response, n, stream=options.include_partial_messages)
+        return self._run(response, len(self.calls), saved, stream=options.include_partial_messages)
 
     def _save(self, path: Path, session_id: Any, prompt: Any, response: list[Any], n: int) -> None:
         def entry(kind: str, message: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -177,9 +167,10 @@ class FakeClaudeCode:
                 )
             else:
                 content.append({"type": "tool_use", "id": b.id, "name": b.name, "input": b.input})
-        text = prompt if isinstance(prompt, str) else "<blocks>"
-        entries = [
-            entry("user", {"role": "user", "content": text}),
+        entries = [entry("user", {"role": "user", "content": prompt})]
+        if not isinstance(prompt, str):  # already there, as it was sent
+            entries = []
+        entries += [
             entry("assistant", {"id": f"msg_{n}", "role": "assistant", "content": content}),
         ]
         for b in response:
@@ -191,7 +182,23 @@ class FakeClaudeCode:
         with path.open("a") as f:
             f.writelines(json.dumps(e) + "\n" for e in entries)
 
-    async def _run(self, response: list[Any] | ResultMessage, n: int, *, stream: bool) -> Any:
+    async def _run(
+        self, response: list[Any] | ResultMessage, n: int, saved: Path | None, *, stream: bool
+    ) -> Any:
+        call = self.calls[n - 1]
+        prompt = call["prompt"]
+        if not isinstance(prompt, str):  # messages: each but the last is only recorded
+            async for message in prompt:
+                call["prompt"] = message["message"]["content"]
+                call["transcript"].append(message)
+                if message.get("shouldQuery") is False:
+                    yield replace(_result("success", is_error=False), num_turns=0)
+            if saved is not None:
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                sent = [{**m, "sessionId": call["session_id"]} for m in call["transcript"]]
+                saved.write_text("".join(json.dumps(e) + "\n" for e in sent))
+        if saved is not None and not isinstance(response, ResultMessage):
+            self._save(saved, call["session_id"], prompt, response, n)
         if isinstance(response, ResultMessage):  # an error result, then the SDK raises
             yield response
             raise ClaudeSDKError(response.result or "error")
@@ -420,9 +427,9 @@ def test_foreign_tool_call_ids_are_cleaned_the_same_way_on_both_sides() -> None:
         ModelResponse(parts=[ToolCallPart("find_city", {}, "call_abc.123:xyz")]),
         ModelRequest(parts=[ToolReturnPart("find_city", "Rome", tool_call_id="call_abc.123:xyz")]),
     ]
-    req = to_claude(history, instructions=None, cwd="/x", model="haiku")
-    use = req.transcript[1]["message"]["content"][0]["id"]
-    result = req.transcript[2]["message"]["content"][0]["tool_use_id"]
+    req = to_claude(history, instructions=None, model="haiku")
+    use = req.history[1]["message"]["content"][0]["id"]
+    result = req.history[2]["message"]["content"][0]["tool_use_id"]
     assert use == result == tool_id("call_abc.123:xyz")
     assert re.fullmatch(r"[a-zA-Z0-9_-]+", use)
     assert tool_id("toolu_01ABC") == "toolu_01ABC"  # Anthropic's own ids are kept
@@ -437,8 +444,8 @@ def test_an_anthropic_models_thinking_goes_back_signed(system: str) -> None:
     call = ToolCallPart("find_city", {"landmark": "Colosseum"}, "t1")
     response = ModelResponse(parts=[thought, redacted, call], provider_name=system)
     history = [ModelRequest(parts=[UserPromptPart("where?")]), response, HISTORY[-1]]
-    req = to_claude(history, instructions=None, cwd="/x", model="haiku")
-    content = req.transcript[1]["message"]["content"]
+    req = to_claude(history, instructions=None, model="haiku")
+    content = req.history[1]["message"]["content"]
     assert content[:2] == [
         {"type": "thinking", "thinking": "which city?", "signature": "sig"},
         {"type": "redacted_thinking", "data": "data"},
@@ -451,8 +458,8 @@ def test_another_vendors_thinking_is_not_sent_back() -> None:
     thought = ThinkingPart("hmm", signature="enc", provider_name="openai")
     response = ModelResponse(parts=[thought, TextPart("Rome")], provider_name="openai")
     history = [ModelRequest(parts=[UserPromptPart("where?")]), response, HISTORY[-1]]
-    req = to_claude(history, instructions=None, cwd="/x", model="haiku")
-    assert [b["type"] for b in req.transcript[1]["message"]["content"]] == ["text"]
+    req = to_claude(history, instructions=None, model="haiku")
+    assert [b["type"] for b in req.history[1]["message"]["content"]] == ["text"]
 
 
 def test_a_thinking_only_response_is_not_replayed_as_words() -> None:
@@ -467,14 +474,14 @@ def test_a_thinking_only_response_is_not_replayed_as_words() -> None:
         ModelResponse(parts=[TextPart("nothing yet")]),
         ModelRequest(parts=[UserPromptPart("ok")]),
     ]
-    req = to_claude(history, instructions=None, cwd="/x", model="haiku")
+    req = to_claude(history, instructions=None, model="haiku")
     # the empty turn is dropped and the user turns around it merge (roles must alternate)
-    assert [e["type"] for e in req.transcript] == ["user", "assistant"]
-    assert [b["text"] for b in req.transcript[0]["message"]["content"]] == [
+    assert [e["type"] for e in req.history] == ["user", "assistant", "user"]
+    assert [b["text"] for b in req.history[0]["message"]["content"]] == [
         "hi",
         "what did you say?",
     ]
-    assert "(no response)" not in json.dumps(req.transcript)
+    assert "(no response)" not in json.dumps(req.history)
     assert req.prompt == "ok"
 
 
@@ -639,8 +646,8 @@ def test_a_tool_returned_image_reaches_the_model() -> None:
         ModelResponse(parts=[ToolCallPart("photo", {}, "t1")]),
         ModelRequest(parts=[ToolReturnPart("photo", ["the wall:", png], tool_call_id="t1")]),
     ]
-    req = to_claude(history, instructions=None, cwd="/x", model="haiku")
-    content = req.transcript[-2]["message"]["content"][0]["content"]
+    req = to_claude(history, instructions=None, model="haiku")
+    content = req.history[-1]["message"]["content"][0]["content"]
     assert [b["type"] for b in content] == ["text", "image"]
     assert content[1]["source"]["media_type"] == "image/png"
 
@@ -648,20 +655,16 @@ def test_a_tool_returned_image_reaches_the_model() -> None:
 def test_a_failed_tool_is_flagged_once() -> None:
     """The content was wrapped as an error on top of the API's own is_error flag."""
     failed = ToolReturnPart("find_city", "disk full", tool_call_id="t1", outcome="failed")
-    req = to_claude(
-        [*HISTORY[:2], ModelRequest(parts=[failed])], instructions=None, cwd="/x", model="h"
-    )
-    result = req.transcript[-2]["message"]["content"][0]
+    req = to_claude([*HISTORY[:2], ModelRequest(parts=[failed])], instructions=None, model="h")
+    result = req.history[-1]["message"]["content"][0]
     assert (result["is_error"], result["content"]) == (True, "disk full")
 
 
 def test_a_denied_tool_is_not_an_error() -> None:
     """Every outcome but success was flagged is_error; AnthropicModel flags failed and retried."""
     denied = ToolReturnPart("find_city", "not approved", tool_call_id="t1", outcome="denied")
-    req = to_claude(
-        [*HISTORY[:2], ModelRequest(parts=[denied])], instructions=None, cwd="/x", model="h"
-    )
-    assert req.transcript[-2]["message"]["content"][0]["is_error"] is False
+    req = to_claude([*HISTORY[:2], ModelRequest(parts=[denied])], instructions=None, model="h")
+    assert req.history[-1]["message"]["content"][0]["is_error"] is False
 
 
 def test_a_mid_conversation_system_prompt_is_pydantic_ais_system_text(tmp_path: Path) -> None:
@@ -766,10 +769,8 @@ def test_a_legacy_retry_is_sent_as_other_models_send_it() -> None:
     then refused. pydantic-ai's models send it as a failed tool result."""
     with warnings.catch_warnings(action="ignore"):  # deprecated, still public
         retry = RetryPromptPart("bad args", tool_name="find_city", tool_call_id="t1")  # ty: ignore[deprecated]
-    req = to_claude(
-        [*HISTORY[:2], ModelRequest(parts=[retry])], instructions=None, cwd="/x", model="h"
-    )
-    result = req.transcript[-2]["message"]["content"][0]
+    req = to_claude([*HISTORY[:2], ModelRequest(parts=[retry])], instructions=None, model="h")
+    result = req.history[-1]["message"]["content"][0]
     assert (result["type"], result["tool_use_id"], result["is_error"]) == (
         "tool_result",
         "t1",
@@ -783,7 +784,6 @@ def test_a_summarizing_compaction_is_sent_as_its_summary() -> None:
     req = to_claude(
         [ModelRequest(parts=[summary]), ModelRequest(parts=[UserPromptPart("and now?")])],
         instructions=None,
-        cwd="/x",
         model="h",
     )
     assert "it is 19C there" in req.prompt
@@ -793,9 +793,7 @@ def test_text_content_text_files_and_cache_points_in_a_prompt() -> None:
     """TextContent, CachePoint and text/plain raised UserError; AnthropicModel takes them."""
     note = BinaryContent(b"PELICAN-42", media_type="text/plain")
     content: list[Any] = [TextContent("the code:"), CachePoint(), note]
-    req = to_claude(
-        [ModelRequest(parts=[UserPromptPart(content)])], instructions=None, cwd="/x", model="h"
-    )
+    req = to_claude([ModelRequest(parts=[UserPromptPart(content)])], instructions=None, model="h")
     source = {"type": "text", "media_type": "text/plain", "data": "PELICAN-42"}
     assert req.content == [
         {"type": "text", "text": "the code:"},

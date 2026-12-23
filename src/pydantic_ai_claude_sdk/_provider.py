@@ -1,10 +1,14 @@
 """ClaudeCodeProvider: where the Claude Code CLI runs and how it authenticates."""
 
 import asyncio
+import atexit
 import os
+import shutil
+import tempfile
 import weakref
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 
 import anyio
@@ -21,6 +25,42 @@ ALIASES = {
     "sonnet": "claude-sonnet-5-5",
     "opus": "claude-opus-5-5",
     "fable": "claude-fable-5-2",
+}
+
+
+# What the CLI prefers to the login: a key, another cloud, a profile. Blanked on a subscription
+# (not the base URL or custom headers: a gateway's, which the login goes through).
+OTHER_LOGINS = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_IDENTITY_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+)
+# Nothing of the CLI's own in a request, and no change to it behind pydantic-ai's back.
+QUIET = {
+    # no side calls: the CLI otherwise names each new session with another model call (billed,
+    # rate limited, sent the prompt, outside the response's usage)
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "DISABLE_TELEMETRY": "1",
+    "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",  # nor `@file` in a prompt read from the disk
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+    "DISABLE_AUTO_COMPACT": "1",  # a long history is the caller's to trim
+    "DISABLE_COMPACT": "1",
+    "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1",  # to another model
+    # as AnthropicModel; the CLI's default on a subscription is 1h, whose writes cost 2x the
+    # input, not 1.25x: more than they save an agent (the setting cache="1h" asks for it)
+    "CLAUDE_CODE_PROMPT_CACHE_TTL": "5m",
 }
 
 
@@ -63,14 +103,48 @@ def gateway_env(
     }
 
 
+@cache
+def _scratch() -> Path:
+    """This process's own directory for a machine whose home can't be written (a container with
+    a read-only filesystem and no home): private, deleted at exit."""
+    path = Path(tempfile.mkdtemp(prefix="pydantic-ai-claude-sdk-"))
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return path
+
+
+@cache
+def _in_home(name: str, fallback: str) -> tuple[Path, bool]:
+    """`~/name`, made if missing, and True; where it can't be written, a scratch directory and
+    False. Asked on a run, never when a provider is made: Temporal's workflow sandbox refuses
+    any look at the filesystem, and a model named by id is made there too."""
+    try:
+        path = Path.home() / name
+        path.mkdir(parents=True, exist_ok=True)
+        if os.access(path, os.W_OK):
+            return path, True
+    except OSError, RuntimeError:  # RuntimeError: no home at all
+        pass
+    path = _scratch() / fallback
+    path.mkdir(mode=0o700, exist_ok=True)
+    return path, False
+
+
 @dataclass(frozen=True)
 class ClaudeCodeConfig:
     """What every run of the CLI shares: its working directory, environment and binary."""
 
-    cwd: Path
+    directory: Path | None = None  # where the CLI runs, when told
     env: dict[str, str] = field(default_factory=dict, repr=False)  # gateway key, tokens
     cli_path: str | None = None  # None: the CLI bundled with claude-agent-sdk
     max_concurrency: int | None = None  # CLI runs at once in this process; None: no limit
+
+    @property
+    def cwd(self) -> Path:
+        """Where the CLI runs (made if missing): out of any project, so no CLAUDE.md is read."""
+        if self.directory is None:
+            return _in_home(".cache/pydantic-ai-claude-sdk", "cwd")[0]
+        self.directory.mkdir(parents=True, exist_ok=True)
+        return self.directory
 
     @property
     def config_dir(self) -> Path:
@@ -81,7 +155,16 @@ class ClaudeCodeConfig:
     def config_dir_for(env: dict[str, str]) -> Path:
         """The config dir of a CLI run with this env (over the process's)."""
         config = env.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR")
-        return Path(config) if config else Path.home() / ".claude"
+        return Path(config) if config else _in_home(".claude", "config")[0]
+
+    @staticmethod
+    def config_env(env: dict[str, str]) -> dict[str, str]:
+        """CLAUDE_CONFIG_DIR, only when ~/.claude can't be written and nothing names another.
+        (Never ~/.claude itself: naming it makes the CLI look for another keychain login.)"""
+        if env.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR"):
+            return {}
+        path, home = _in_home(".claude", "config")
+        return {} if home else {"CLAUDE_CONFIG_DIR": str(path)}
 
 
 # one limiter per event loop and limit: shared by every model in the process (each model makes
@@ -103,8 +186,8 @@ def run_slot(limit: int | None) -> AbstractAsyncContextManager[object]:
 class ClaudeCodeProvider(Provider[ClaudeCodeConfig]):
     """Claude Code, on the logged-in `claude` account (`claude /login`), so on a subscription.
 
-    - `subscription` (default): ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN are blanked for the
-      CLI, so a key in the environment never bills the API instead.
+    - `subscription` (default): ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN and the switches to
+      other clouds are blanked for the CLI, so a key in the environment never bills the API instead.
     - `gateway=True`: through a LiteLLM proxy, still on the subscription (gateway_env, from
       $CLAUDE_SDK_GATEWAY_URL / $CLAUDE_SDK_GATEWAY_KEY); `tags` label its traces. For other
       proxy settings pass `env=gateway_env(base_url=..., api_key=..., headers=...)`.
@@ -114,7 +197,10 @@ class ClaudeCodeProvider(Provider[ClaudeCodeConfig]):
     - `max_concurrency`: how many CLI runs (one Node process each) this process runs at once,
       across every model on a provider with the same limit; the rest wait. Default 8.
     - `env` is merged last, for anything else the CLI reads.
-    - `cwd`: where the CLI runs; kept out of any project so no CLAUDE.md is read."""
+    - `cwd`: where the CLI runs; kept out of any project so no CLAUDE.md is read. Default
+      ~/.cache/pydantic-ai-claude-sdk, or a temporary directory where home can't be written.
+
+    Making a provider reads and writes no files (Temporal's workflow sandbox allows neither)."""
 
     def __init__(  # noqa: PLR0913 - keyword-only configuration
         self,
@@ -128,19 +214,15 @@ class ClaudeCodeProvider(Provider[ClaudeCodeConfig]):
         oauth_token: str | None = None,
         max_concurrency: int | None = 8,
     ) -> None:
-        path = Path(cwd) if cwd else Path.home() / ".cache" / "pydantic-ai-claude-sdk"
-        path.mkdir(parents=True, exist_ok=True)
         self._client = ClaudeCodeConfig(
-            cwd=path,
+            directory=Path(cwd) if cwd else None,
             max_concurrency=max_concurrency,
             env={
-                **({"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": ""} if subscription else {}),
+                **(dict.fromkeys(OTHER_LOGINS, "") if subscription else {}),
                 **({"CLAUDE_CODE_OAUTH_TOKEN": oauth_token} if oauth_token else {}),
                 **(gateway_env(tags) if gateway else {}),
                 "ENABLE_TOOL_SEARCH": "false",  # every tool up front; pydantic-ai does search
-                # no side calls: the CLI otherwise names each new session with another model
-                # call (billed, rate limited, sent the prompt, outside the response's usage)
-                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                **QUIET,
                 **(env or {}),
             },
             cli_path=cli_path,
@@ -175,7 +257,7 @@ class ClaudeCodeProvider(Provider[ClaudeCodeConfig]):
             ModelProfile(
                 supports_json_schema_output=True,
                 supports_forced_tool_choice=False,
-                # the Messages API's, not the CLI's: a transcript has no system turns, so a
+                # the Messages API's, not the CLI's: it takes no system turns, so a
                 # mid-conversation system prompt goes as pydantic-ai's own <system> user text
                 supports_inline_system_prompts=False,
                 supports_request_scoped_system_prompts=False,

@@ -3,24 +3,61 @@ pydantic-ai stream events. Non-streamed requests consume this same stream, so bo
 every wire item in one place."""
 
 import json
+import math
 from collections.abc import AsyncGenerator, AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
 import anyio
+from anthropic.types.beta import (
+    BetaServerToolUseBlock,
+    BetaTextCitation,
+    BetaWebSearchToolResultBlock,
+)
 from claude_agent_sdk import AssistantMessage, ResultMessage, StreamEvent
+from pydantic import TypeAdapter
 from pydantic_ai._genai_prices import best_effort_price
 from pydantic_ai._parts_manager import ModelResponsePartsManager
 from pydantic_ai.exceptions import ModelTimeoutError
-from pydantic_ai.messages import ModelResponseStreamEvent, ThinkingPart, ToolCallPart
+from pydantic_ai.messages import ModelResponseStreamEvent, TextPart, ThinkingPart, ToolCallPart
 from pydantic_ai.models import StreamedResponse
+from pydantic_ai.models.anthropic._citations import citations_provider_details, map_citations
+from pydantic_ai.models.anthropic._native_tools import (
+    map_server_tool_use_block,
+    map_web_search_tool_result_block,
+)
 
 from pydantic_ai_claude_sdk import _response
 from pydantic_ai_claude_sdk._mapping import PREFIX, STRUCTURED_OUTPUT
 from pydantic_ai_claude_sdk._provider import resolve_alias
 
 Message = AssistantMessage | StreamEvent | ResultMessage
+_CITATION: TypeAdapter[BetaTextCitation] = TypeAdapter(BetaTextCitation)
+
+
+@dataclass
+class Clock:
+    """The `timeout` setting: it runs from when the CLI run starts, not while the request waits
+    for a slot (max_concurrency): under load, requests timed out before they were ever sent."""
+
+    timeout: float | None = None
+    deadline: float = math.inf  # anyio's clock
+    _scope: anyio.CancelScope | None = None  # of the message being waited for
+
+    def start(self) -> None:
+        if self.timeout is None:
+            return
+        self.deadline = anyio.current_time() + self.timeout
+        if self._scope is not None:
+            self._scope.deadline = self.deadline
+
+    async def next(self, stream: AsyncGenerator[Message], model_name: str) -> Message:
+        """The next message, within the deadline (a cancel scope per await: none may span the
+        generator's yields)."""
+        with anyio.CancelScope(deadline=self.deadline) as self._scope:
+            return await anext(stream)
+        raise ModelTimeoutError(model_name, "Claude Code timed out")
 
 
 @dataclass
@@ -30,25 +67,15 @@ class ClaudeCodeStreamedResponse(StreamedResponse):
     _provider_url: str
     _stream: AsyncGenerator[Message]
     _names: dict[str, str] = field(default_factory=dict)  # Claude Code's tool name -> ours
-    _deadline: float | None = None  # anyio clock; from the `timeout` setting
+    _clock: Clock = field(default_factory=Clock)
     _timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
     _model_id: str | None = None  # the model that answered (an alias resolved)
     _native: set[int] = field(default_factory=set)  # StructuredOutput blocks: streamed as text
     _stop_reason: str | None = None
     _diagnostics: Any = None  # message_start's cache diagnostics, when sent
     _raw_usage: dict[str, Any] = field(default_factory=dict)  # merged across events
+    _citations: dict[int, list[BetaTextCitation]] = field(default_factory=dict)  # by block
     _native_mode: bool = False  # NativeOutput: the answer is the StructuredOutput call
-
-    async def _next(self) -> Message:
-        """The next message, within the deadline (a cancel scope per await: none may span
-        the generator's yields)."""
-        if self._deadline is None:
-            return await anext(self._stream)
-        try:
-            with anyio.fail_after(max(self._deadline - anyio.current_time(), 0)):
-                return await anext(self._stream)
-        except TimeoutError as e:
-            raise ModelTimeoutError(self._model_name, "Claude Code timed out") from e
 
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         """One model call is the response. A run makes another only (max_turns=1) to retry a
@@ -56,7 +83,7 @@ class ClaudeCodeStreamedResponse(StreamedResponse):
         max_tokens, which isn't this response: the run is stopped there."""
         while True:
             try:
-                msg = await self._next()
+                msg = await self._clock.next(self._stream, self._model_name)
             except StopAsyncIteration:
                 return
             if isinstance(msg, ResultMessage):
@@ -80,6 +107,7 @@ class ClaudeCodeStreamedResponse(StreamedResponse):
         new.special_token_restorer = old.special_token_restorer
         self.__dict__["_parts_manager"] = new  # a cached_property on StreamedResponse
         self._native.clear()
+        self._citations.clear()
         self._stop_reason = None
         self._raw_usage = {}
 
@@ -91,7 +119,7 @@ class ClaudeCodeStreamedResponse(StreamedResponse):
         self.finish_reason = "length"
         self.provider_details = {"finish_reason": "max_tokens"}
 
-    def _map(self, event: dict[str, Any]) -> list[ModelResponseStreamEvent]:  # noqa: PLR0911
+    def _map(self, event: dict[str, Any]) -> list[ModelResponseStreamEvent]:  # noqa: PLR0911, PLR0912
         kind, index = event.get("type"), event.get("index", 0)
         if kind == "message_start":
             if not self.provider_response_id:  # when the answer starts, as AnthropicModel's
@@ -108,6 +136,8 @@ class ClaudeCodeStreamedResponse(StreamedResponse):
             return []
         if kind == "content_block_start":
             return self._start(event.get("content_block", {}), index)
+        if kind == "content_block_stop":
+            return self._cite(index)
         if kind != "content_block_delta":
             return []
         delta = event.get("delta", {})
@@ -130,6 +160,9 @@ class ClaudeCodeStreamedResponse(StreamedResponse):
             case "thinking_delta" if delta.get("thinking"):
                 content = delta["thinking"]
                 return list(pm.handle_thinking_delta(vendor_part_id=index, content=content))
+            case "citations_delta" if delta.get("citation"):
+                citation = _CITATION.validate_python(delta["citation"])
+                self._citations.setdefault(index, []).append(citation)
             case "signature_delta" if delta.get("signature"):
                 signature = delta["signature"]
                 return list(
@@ -150,6 +183,18 @@ class ClaudeCodeStreamedResponse(StreamedResponse):
                     provider_name=self.provider_name,
                 )
             )
+        if block.get("type") == "server_tool_use":  # web search, run by the API in this call
+            call = map_server_tool_use_block(
+                BetaServerToolUseBlock.model_validate(block), self.provider_name
+            )
+            if not block.get("input"):  # its input comes in deltas
+                call = replace(call, args=None)
+            return [pm.handle_part(vendor_part_id=index, part=call)]
+        if block.get("type") == "web_search_tool_result":
+            found = map_web_search_tool_result_block(
+                BetaWebSearchToolResultBlock.model_validate(block), self.provider_name
+            )
+            return [pm.handle_part(vendor_part_id=index, part=found)]
         if block.get("type") != "tool_use":
             return []
         name = str(block.get("name", ""))
@@ -160,6 +205,22 @@ class ClaudeCodeStreamedResponse(StreamedResponse):
         return list(
             self._parts_manager.handle_tool_call_delta_events(
                 vendor_part_id=index, tool_name=tool_name, args=None, tool_call_id=block.get("id")
+            )
+        )
+
+    def _cite(self, index: int) -> list[ModelResponseStreamEvent]:
+        """A finished text block's citations, on its part."""
+        raw = self._citations.pop(index, [])
+        part = self._parts_manager.get_part_by_vendor_id(index)
+        if not raw or not isinstance(part, TextPart):
+            return []
+        return list(
+            self._parts_manager.handle_text_delta(
+                vendor_part_id=index,
+                content="",
+                provider_name=self.provider_name,
+                provider_details=citations_provider_details(raw),
+                citations=map_citations(raw, part.content, []),
             )
         )
 

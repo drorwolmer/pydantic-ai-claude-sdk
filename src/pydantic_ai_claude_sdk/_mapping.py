@@ -1,15 +1,16 @@
-"""pydantic-ai messages as a Claude Code run: a system prompt, a session transcript to resume
-(Anthropic content blocks, chained entries) and a prompt."""
+"""pydantic-ai messages as a Claude Code run: a system prompt, and the conversation as
+messages of Anthropic content blocks."""
 
+import asyncio
 import hashlib
 import json
 import re
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from claude_agent_sdk import ResultMessage
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
     ERROR_OUTCOMES,
@@ -38,6 +39,8 @@ from pydantic_ai.models import (
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai.models.anthropic._citations import citations_fit_text, map_citation_for_replay
+from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.tools import ToolDefinition
 
 if TYPE_CHECKING:
@@ -46,15 +49,10 @@ if TYPE_CHECKING:
 SERVER = "pyai"
 PREFIX = f"mcp__{SERVER}__"
 STRUCTURED_OUTPUT = "StructuredOutput"  # Claude Code's own tool for --json-schema answers
-# The prompt after tool results with no text: Claude Code needs a user message to answer (an
-# exception to "no placeholder content": the CLI refuses a run without a prompt).
+# The prompt after tool results with no text, when the CLI's own session is resumed: they are
+# already in it, and the CLI refuses a run without a prompt. (A history sent as messages needs
+# none: its last message is the results.)
 CONTINUE = "<system-reminder>The tool results are above. Continue.</system-reminder>"
-# Resuming a session whose last entry is a user turn (tool results), Claude Code's loader takes
-# the turn for an interrupted one and inserts an assistant turn "No response requested." before
-# the prompt: the model took it for its own words (and apologised for it), and it broke the
-# cached prefix on every request. What the CLI itself writes after a max_turns stop, last, makes
-# the session one that ended, and nothing is inserted. It adds no text to the request.
-ENDED = {"type": "max_turns_reached", "maxTurns": 1, "turnCount": 2, "exitCommitted": False}
 
 Block = dict[str, Any]  # an Anthropic content block, as JSON
 _ANTHROPIC = frozenset({"anthropic", "claude-code"})  # whose thinking signatures verify here
@@ -66,8 +64,8 @@ class ClaudeRequest:
     """One request, in Claude Code's terms."""
 
     system: str
-    transcript: list[dict[str, Any]]  # session entries to resume from (empty: a fresh session)
-    prompt: str  # the last request's text (its tool results are in the transcript)
+    history: list[Block]  # every turn, the last request's too, as messages (one turn: empty)
+    prompt: str  # the last request's text, without its tool results (a resumed session has them)
     content: list[Block] | None = None  # the prompt as blocks, when it has more than text
     tools: list[ToolDefinition] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)  # this request's CLI env, from settings
@@ -125,27 +123,20 @@ def mcp_schema(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 def to_claude(
-    messages: Sequence[ModelMessage], *, instructions: str | None, cwd: str, model: str
+    messages: Sequence[ModelMessage], *, instructions: str | None, model: str
 ) -> ClaudeRequest:
-    """The last message must be a request (it is what the model answers). Its blocks are the
-    prompt; everything before it becomes the transcript."""
+    """The last message must be a request: it is what the model answers."""
     if not messages or not isinstance(messages[-1], ModelRequest):
         raise UnexpectedModelBehavior("the last message must be a ModelRequest")
     system, turns = conversation(messages)  # system: then the instructions
-    # The last request's tool results go into the transcript too: resuming, Claude Code marks
-    # every tool_use the transcript leaves unanswered "[Tool call interrupted ...]", and the
-    # model then calls the tool again. The rest (text, images) is the prompt.
     history = turns[:-1] if turns and turns[-1][0] == "user" else turns
     last = turns[-1][1] if history is not turns else []
-    results = [b for b in last if b["type"] == "tool_result"]
     rest = [b for b in last if b["type"] != "tool_result"]
-    if results:
-        history.append(("user", results))
     if instructions:
         system.append(instructions)
     return ClaudeRequest(
         system="\n\n".join(system),
-        transcript=transcript(history, cwd=cwd, model=model),
+        history=frames([*history, ("user", last or [text(CONTINUE)])], model) if history else [],
         prompt="\n\n".join(b["text"] for b in rest if b["type"] == "text") or CONTINUE,
         content=rest if any(b["type"] != "text" for b in rest) else None,
     )
@@ -221,9 +212,11 @@ def response_blocks(message: ModelResponse) -> list[Block]:
     model made it (this one or AnthropicModel: canonical system "anthropic"), as AnthropicModel
     sends it, so the reasoning carries across tool turns; another vendor's is dropped (its
     signature means nothing here), as is what another model's own tools, files or compaction
-    produced (nothing Claude Code can replay)."""
+    produced (nothing Claude Code can replay). A web search goes back with its results, which
+    the citations in the text point into; one cut off before its results doesn't."""
     blocks: list[Block] = []
     anthropic = (message.canonical_system or message.provider_name) in _ANTHROPIC
+    searched = _searches(message) if anthropic else set()
     for part in message.parts:
         match part:
             case ThinkingPart() if anthropic and part.signature:
@@ -234,7 +227,15 @@ def response_blocks(message: ModelResponse) -> list[Block]:
                     blocks.append({"type": "thinking", **thinking})
             case TextPart():
                 if part.content:
-                    blocks.append(text(part.content))
+                    cited = _citations(part) if searched else []
+                    extra = {"citations": cited} if cited else {}
+                    blocks.append({**text(part.content), **extra})
+            case NativeToolCallPart() if part.tool_call_id in searched:
+                use = {"id": part.tool_call_id, "name": "web_search", "input": part.args_as_dict()}
+                blocks.append({"type": "server_tool_use", **use})
+            case NativeToolReturnPart() if part.tool_call_id in searched:
+                found = {"tool_use_id": part.tool_call_id, "content": part.content}
+                blocks.append({"type": "web_search_tool_result", **found})
             case ToolCallPart():  # ToolSearch and capability calls too
                 blocks.append(
                     {
@@ -256,6 +257,30 @@ def response_blocks(message: ModelResponse) -> list[Block]:
             case _:
                 raise UserError(f"Claude Code can't replay a {type(part).__name__}")
     return blocks
+
+
+def _searches(message: ModelResponse) -> set[str]:
+    """The ids of the response's web searches that have both their call and their results."""
+    search = [
+        p
+        for p in message.parts
+        if isinstance(p, NativeToolCallPart | NativeToolReturnPart)
+        and p.tool_name == WebSearchTool.kind
+    ]
+    calls = {p.tool_call_id for p in search if isinstance(p, NativeToolCallPart)}
+    found = {
+        p.tool_call_id
+        for p in search
+        if isinstance(p, NativeToolReturnPart) and isinstance(p.content, dict | list)
+    }
+    return calls & found
+
+
+def _citations(part: TextPart) -> list[Any]:
+    raw = (part.provider_details or {}).get("citations")
+    if not isinstance(raw, list) or not citations_fit_text(part):
+        return []
+    return [c for r in raw if isinstance(r, dict) and (c := map_citation_for_replay(r))]
 
 
 def text(value: str) -> Block:
@@ -296,70 +321,69 @@ def content_blocks(item: object, *, where: str) -> list[Block]:  # noqa: PLR0911
     )
 
 
-def transcript(
-    turns: list[tuple[str, list[Block]]], *, cwd: str, model: str
-) -> list[dict[str, Any]]:
-    """Claude Code session entries for these turns, chained by parentUuid."""
-    if not turns:
-        return []
-    session_id = str(uuid.uuid4())
-    now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-    entries: list[dict[str, Any]] = []
-    parent: str | None = None
+def frames(turns: Sequence[tuple[str, list[Block]]], model: str) -> list[Block]:
+    """The turns as the messages the SDK streams to the CLI. All but the last user turn are only
+    recorded (`shouldQuery`: false). A response needs the API's fields around its content: from
+    a message without a model the CLI drops the thinking."""
+    out: list[Block] = []
     for role, blocks in turns:
-        entry_id = str(uuid.uuid4())
-        if role == "user":
-            message: dict[str, Any] = {"role": "user", "content": blocks}
-        else:
+        message: Block = {"role": role, "content": blocks}
+        if role == "assistant":
             uses_tools = any(b["type"] == "tool_use" for b in blocks)
-            message = {
+            message |= {
                 "id": f"msg_{uuid.uuid4().hex[:24]}",
                 "type": "message",
-                "role": "assistant",
                 "model": model,
-                "content": blocks,
                 "stop_reason": "tool_use" if uses_tools else "end_turn",
                 "stop_sequence": None,
                 "usage": {"input_tokens": 0, "output_tokens": 0},
             }
-        entries.append(
-            {
-                "parentUuid": parent,
-                "isSidechain": False,
-                "type": role,
-                "message": message,
-                "uuid": entry_id,
-                "timestamp": now,
-                "userType": "external",
-                "cwd": cwd,
-                "sessionId": session_id,
-            }
-        )
-        parent = entry_id
-    if turns[-1][0] == "user":  # it ends on tool results: say the turn ended, see ENDED
-        entries.append({**entries[-1], "parentUuid": parent, "uuid": str(uuid.uuid4())})
-        del entries[-1]["message"]
-        entries[-1].update(type="attachment", attachment=ENDED)
-    return entries
+        out.append({"type": role, "message": message, "parent_tool_use_id": None})
+        if role == "user":
+            out[-1]["shouldQuery"] = False
+    out[-1].pop("shouldQuery", None)
+    return out
 
 
-def prompt(req: ClaudeRequest) -> str | AsyncIterator[dict[str, Any]]:
-    """The prompt as `query` takes it: text, or one streamed user message of blocks."""
-    if req.content is None:
-        return req.prompt
-    return _one_message(req.content)
+class Input:
+    """What a run is sent: the prompt alone (a first request, or one that resumes a session), or
+    the whole conversation, message by message. The CLI answers a message it only records with
+    a result of its own (`recorded` tells them from the run's), and the next one waits for it:
+    sent together, the CLI merges them."""
 
+    def __init__(self, req: ClaudeRequest, *, resumed: bool) -> None:
+        self._history = [] if resumed else req.history
+        self._waiting = 0
+        self._ready = asyncio.Event()
+        if self._history:
+            self.prompt: str | AsyncIterator[Block] = self._messages()
+        elif req.content is None:
+            self.prompt = req.prompt
+        else:
+            message = {"role": "user", "content": req.content}
+            self._history = [{"type": "user", "message": message, "parent_tool_use_id": None}]
+            self.prompt = self._messages()
 
-async def _one_message(content: list[Block]) -> AsyncIterator[dict[str, Any]]:
-    yield {
-        "type": "user",
-        "message": {"role": "user", "content": content},
-        "parent_tool_use_id": None,
-    }
+    async def _messages(self) -> AsyncIterator[Block]:
+        for message in self._history:
+            if waits := message.get("shouldQuery") is False:
+                self._waiting += 1
+                self._ready.clear()
+            yield message
+            if waits:
+                await self._ready.wait()
+
+    def recorded(self, result: ResultMessage) -> bool:
+        """The result only says a message of the history was recorded (an error is the run's)."""
+        if not self._waiting or result.is_error:
+            return False
+        self._waiting -= 1
+        self._ready.set()
+        return True
 
 
 def dumps(req: ClaudeRequest) -> str:
     """For debugging: the request as Claude Code will see it."""
     return json.dumps(
-        {"system": req.system, "transcript": req.transcript, "prompt": req.prompt}, indent=2
+        {"system": req.system, "history": req.history, "prompt": req.prompt}, indent=2
     )

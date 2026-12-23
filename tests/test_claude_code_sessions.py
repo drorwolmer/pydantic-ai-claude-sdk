@@ -1,5 +1,5 @@
 """Prompt caching across requests (pydantic_ai_claude_sdk._sessions): a request resumes the
-CLI's own saved session of the request before it. A transcript rebuilt from the history lacked
+CLI's own saved session of the request before it. The history sent as messages lacks
 what the CLI had added (its reminders, a tail system message, the prompt), so the cached prefix
 broke after the system prompt and every request wrote the whole history to the cache again
 (live, a 5-request Haiku loop: 32k read / 38k written; resumed, 61k / 10k)."""
@@ -16,7 +16,7 @@ from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserProm
 from pydantic_ai.models import ModelRequestParameters
 
 import pydantic_ai_claude_sdk as claude_code
-from pydantic_ai_claude_sdk._mapping import ENDED, PREFIX, STRUCTURED_OUTPUT
+from pydantic_ai_claude_sdk._mapping import PREFIX, STRUCTURED_OUTPUT
 from pydantic_ai_claude_sdk._sessions import SessionStore
 from test_claude_code import (
     FakeClaudeCode,
@@ -53,7 +53,7 @@ def test_the_next_request_resumes_the_clis_own_session(
     assert "no-session-persistence" not in first["options"].extra_args
     assert first["session_id"] is not None  # --session-id: ours, to find the file
     transcript = second["transcript"]
-    assert _ids(transcript) == {1}  # what the CLI saved, not a rebuilt transcript
+    assert _ids(transcript) == {1}  # what the CLI saved, not the history as messages
     assert transcript[0]["message"]["content"] == "Where is the Colosseum?"
     *_, result = transcript
     assert result["message"]["content"] == [
@@ -71,7 +71,7 @@ def test_the_next_request_resumes_the_clis_own_session(
 def test_a_miss_persists_its_session_for_the_next_request(
     fake: FakeClaudeCode, tmp_path: Path
 ) -> None:
-    """A history from elsewhere (another process): the rebuilt transcript, persisted."""
+    """A history from elsewhere (another process): sent as messages, and persisted."""
     fake.responses = [[TextBlock("Rome.")], [TextBlock("Yes.")]]
     history: list[Any] = [
         ModelRequest(parts=[UserPromptPart("Which city?")]),
@@ -80,7 +80,7 @@ def test_a_miss_persists_its_session_for_the_next_request(
     agent = Agent(_model(tmp_path))
     run = asyncio.run(agent.run("Sure?", message_history=history))
     first = fake.calls[0]
-    assert _ids(first["transcript"]) == {None}  # rebuilt
+    assert _ids(first["transcript"]) == {None}  # the history, as messages
     assert "no-session-persistence" not in first["options"].extra_args
     asyncio.run(agent.run("Really?", message_history=run.all_messages()))
     assert _ids(fake.calls[1]["transcript"]) == {None, 1}  # the first run's own session
@@ -136,8 +136,8 @@ def test_an_incomplete_session_is_not_kept(fake: FakeClaudeCode, tmp_path: Path)
     fake.incomplete = True
     asyncio.run(_city_agent(_model(tmp_path)).run("Where is the Colosseum?"))
     transcript = fake.calls[1]["transcript"]
-    assert _ids(transcript) == {None}  # rebuilt
-    assert transcript[-1]["attachment"] == ENDED
+    assert _ids(transcript) == {None}  # the history, as messages
+    assert transcript[-1]["message"]["content"][0]["type"] == "tool_result"
 
 
 def test_branches_from_one_history_resume_their_own_copies(
