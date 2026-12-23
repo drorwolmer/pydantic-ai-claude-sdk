@@ -9,16 +9,16 @@ authors = [{ name = "Dror Wolmer" }]
 dependencies = [
     # private modules of both are used (transport, parts manager, model helpers): keep the
     # ranges narrow and widen them only after the tests pass on the new version
-    "claude-agent-sdk>=0.2.189,<0.3",
-    "pydantic-ai-slim[anthropic]>=2.75.0,<2.76",
+    "claude-agent-sdk>=0.2.204,<0.3",
+    "pydantic-ai-slim[anthropic]>=2.84.0,<2.85",
     "anyio>=4.9",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=9.0",
-    "ruff>=0.17.6",
-    "ty>=0.0.1a20",
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
 ]
 
 [build-system]

@@ -249,6 +249,46 @@ def test_a_thinking_level_on_a_budget_model_is_its_budget(
     assert (thinking["type"], thinking["budget_tokens"]) == ("enabled", 2048)
 
 
+@pytest.mark.parametrize(
+    ("name", "settings", "thinking", "effort"),
+    [
+        ("haiku", {"thinking_summary": True}, {"type": "adaptive", "display": "summarized"}, None),
+        ("haiku", {"thinking_summary": False}, {"type": "adaptive", "display": "omitted"}, None),
+        (
+            "haiku",
+            {"thinking": "low", "thinking_summary": False},
+            {"type": "adaptive", "display": "omitted"},
+            "low",
+        ),
+        ("haiku", {"thinking": False, "thinking_summary": True}, {"type": "disabled"}, None),
+        (
+            "opus",  # always thinks
+            {"thinking": False, "thinking_summary": True},
+            {"type": "adaptive", "display": "summarized"},
+            "low",
+        ),
+    ],
+)
+def test_thinking_summary_is_the_display(  # noqa: PLR0913, PLR0917
+    fake: FakeClaudeCode, tmp_path: Path, name: str, settings: Any, thinking: Any, effort: Any
+) -> None:
+    """As AnthropicModel; it never turns thinking on or off."""
+    fake.responses = [[TextBlock("hi")]]
+    asyncio.run(Agent(_model(tmp_path, name=name)).run("hi", model_settings=settings))
+    options = fake.calls[0]["options"]
+    assert (options.thinking, options.effort) == (thinking, effort)
+
+
+def test_a_thinking_config_overriding_the_summary_warns(
+    fake: FakeClaudeCode, tmp_path: Path
+) -> None:
+    fake.responses = [[TextBlock("hi")]]
+    model = _model(tmp_path, claude_code_thinking={"type": "adaptive"})
+    msgs: list[Any] = [ModelRequest(parts=[UserPromptPart("hi")])]
+    with pytest.warns(UserWarning, match="claude_code_thinking"):
+        asyncio.run(model.request(msgs, {"thinking_summary": True}, ModelRequestParameters()))
+
+
 def test_a_too_long_prompt_is_a_context_window_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -603,6 +643,7 @@ _FORWARDED: dict[str, Any] = {
     "extra_body": {"metadata": {"user_id": "u1"}},
     "extra_headers": {"x-probe": "1"},
     "thinking": "low",
+    "thinking_summary": True,
     "cache": False,
     "tool_choice": "none",
 }

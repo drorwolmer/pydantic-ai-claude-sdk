@@ -129,6 +129,7 @@ settings = ClaudeCodeModelSettings(
     max_tokens=1000,
     timeout=120,  # seconds, the whole CLI run (ModelTimeoutError)
     thinking="high",  # True/False or a level -> Claude Code thinking + effort
+    thinking_summary=True,  # False: it thinks, but its text isn't returned
     stop_sequences=["END"],
     max_retries=2,  # the CLI's own API retries
     extra_headers={"X-Trace": "abc"},
@@ -168,7 +169,7 @@ and the account's email. Turn it off when your agent should see them.
 | Message history | Earlier tool calls and results replayed as real blocks; history from other Anthropic models works |
 | Prompt caching | On by default and carried across requests; `cache=False` turns it off |
 | Images, PDFs, text files | In prompts and in tool returns |
-| Thinking | `thinking=` levels mapped like pydantic-ai's Anthropic model; signed thinking replayed in history; `thinking=False` really disables it |
+| Thinking | `thinking=` levels mapped like pydantic-ai's Anthropic model; signed thinking replayed in history; `thinking=False` really disables it; `thinking_summary` shows or hides its text |
 | `max_tokens`, `timeout`, `stop_sequences`, `extra_headers`, `extra_body`, `max_retries` | Mapped to the CLI's env or request body |
 | `tool_choice` | `"none"`, `"auto"` and a list of names narrow the tools offered |
 | Usage and cost | Tokens, cache reads and writes, thinking tokens; cost at Anthropic's API list price (the subscription itself bills nothing) |

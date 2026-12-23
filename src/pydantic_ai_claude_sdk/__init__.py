@@ -26,7 +26,8 @@ one request is one Claude Code run stopped after its first model call:
 Supported: streaming (every request streams: --include-partial-messages), NativeOutput (Claude
 Code's --json-schema), images, PDFs and text documents in prompts and tool returns, signed
 thinking from Anthropic models replayed in history (as AnthropicModel does),
-`thinking`, `tool_choice` (narrows; a call can't be forced, so an explicit 'required' raises),
+`thinking`, `thinking_summary`, `tool_choice` (narrows; a call can't be forced, so an explicit
+'required' raises),
 `max_tokens`, `timeout`, `extra_headers`, `extra_body` and `stop_sequences` (merged into the
 CLI's request body), `cache=False`, count_tokens (the
 request cut off after one output token: there's no count endpoint), and the settings in
@@ -80,7 +81,11 @@ from pydantic_ai.models._tool_choice import (
     support_tool_forcing,
 )
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.profiles.anthropic import ANTHROPIC_THINKING_BUDGET_MAP, resolve_anthropic_effort
+from pydantic_ai.profiles.anthropic import (
+    ANTHROPIC_THINKING_BUDGET_MAP,
+    resolve_anthropic_effort,
+    resolve_anthropic_thinking_display,
+)
 from pydantic_ai.settings import ModelSettings, ThinkingLevel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
@@ -126,7 +131,8 @@ class ClaudeCodeModelSettings(ModelSettings, total=False):
     """Settings for ClaudeCodeModel, besides the generic ones it maps."""
 
     claude_code_thinking: ThinkingConfigAdaptive | ThinkingConfigEnabled | ThinkingConfigDisabled
-    """Claude Code's thinking config as is; takes precedence over `thinking`."""
+    """Claude Code's thinking config as is; takes precedence over `thinking` and
+    `thinking_summary`."""
 
     claude_code_effort: Effort
     """Claude Code's effort level as is; takes precedence over `thinking`'s."""
@@ -342,7 +348,7 @@ class ClaudeCodeModel(Model):
             # it through); the stream turns that call into the JSON text NativeOutput parses
             schema = mcp_schema(params.output_object.json_schema)
             req.options["output_format"] = {"type": "json_schema", "schema": schema}
-        req.options.update(self._thinking(params.thinking))
+        req.options.update(self._thinking(params.thinking, s.get("thinking_summary")))
         if "claude_code_thinking" in s:
             req.options["thinking"] = s["claude_code_thinking"]
         if "claude_code_effort" in s:
@@ -372,25 +378,36 @@ class ClaudeCodeModel(Model):
         req.session = _sessions.plan(messages, req, store=params.output_mode != "native")
         return req
 
-    def _thinking(self, thinking: ThinkingLevel | None) -> dict[str, Any]:
+    def _thinking(
+        self,
+        thinking: ThinkingLevel | None,
+        summary: bool | None,  # noqa: FBT001
+    ) -> dict[str, Any]:
         """pydantic-ai's unified `thinking` as Claude Code's thinking and effort, by
         AnthropicModel's rules (_translate_thinking, _build_output_config): a model that can't
         turn thinking off thinks adaptively at effort low; a model without adaptive thinking
-        gets the level's budget. Thinking that's asked for is shown (display "summarized"):
-        Claude Code otherwise sends none of its text."""
+        gets the level's budget. Thinking that's asked for is shown (display "summarized")
+        unless `thinking_summary` is False: Claude Code otherwise sends none of its text.
+        `thinking_summary` alone sets the display of a model that thinks by default."""
         profile = self.profile
         effort_ok = profile.get("anthropic_supports_effort", False)
+        display = resolve_anthropic_thinking_display(None, summary)
+        shown = {"type": "adaptive", "display": display} if display else {"type": "adaptive"}
         if thinking is None:
-            return {}
+            by_default = profile.get("thinking_enabled_by_default", False)
+            return {"thinking": shown} if display and by_default else {}
         if thinking is False:
-            if profile.get("thinking_always_enabled", False):
-                return {"thinking": {"type": "adaptive"}, "effort": "low"} if effort_ok else {}
-            return {"thinking": {"type": "disabled"}}
+            if not profile.get("thinking_always_enabled", False):
+                return {"thinking": {"type": "disabled"}}
+            if effort_ok:
+                return {"thinking": shown, "effort": "low"}
+            return {"thinking": shown} if display else {}
         if profile.get("anthropic_supports_adaptive_thinking", False):
-            config: dict[str, Any] = {"type": "adaptive", "display": "summarized"}
+            config: dict[str, Any] = {"type": "adaptive"}
         else:
             budget = ANTHROPIC_THINKING_BUDGET_MAP[thinking]
-            config = {"type": "enabled", "budget_tokens": budget, "display": "summarized"}
+            config = {"type": "enabled", "budget_tokens": budget}
+        config["display"] = display or "summarized"
         if thinking is True or not effort_ok:
             return {"thinking": config}
         effort = resolve_anthropic_effort(
@@ -431,6 +448,12 @@ class ClaudeCodeModel(Model):
     ) -> tuple[str, ...]:
         names = ("claude_code_thinking", "claude_code_effort")
         return tuple(n for n in names if model_settings.get(n) is not None)
+
+    def _settings_overriding_thinking_summary(
+        self, model_settings: Mapping[str, object]
+    ) -> tuple[str, ...]:
+        name = "claude_code_thinking"
+        return (name,) if model_settings.get(name) is not None else ()
 
     def _overrides_unified_effort(self, model_settings: Mapping[str, object]) -> bool:
         return model_settings.get("claude_code_effort") is not None
