@@ -21,11 +21,18 @@ the CLI's sessions, 61k read / 10k written).
 - the instructions are always the request's own, not those of the session's first request
   (`snapshot`: False, the SDK's option). Unchanged, the request starts with the same bytes.
 
-The store keeps the last 64 sessions (they hold the whole conversation and the account email:
-a private temp dir, files 0600, deleted at exit). Never stored: count_tokens's runs (cut off),
-NativeOutput's (the answer is a StructuredOutput call that ran inside the CLI, not the text
-pydantic-ai replays), a stream left early, a response cut off at max_tokens, a file that
-doesn't hold the whole response. Nothing is left in the CLI's projects/ folder.
+A chat keeps two sessions in the store: its latest, and the one its last question started from,
+so that asking that question again ("Try again") hits too. A run that goes on from a session
+drops the ones before. Two conversations that branch from one history share it only until one
+of them goes on; the other then sends its history once. (An answer that "Try again" replaced
+stays until it is the oldest: it may be such a branch.)
+
+The store keeps the last 64 sessions; past that, those kept for "Try again" go first (they hold
+the whole conversation and the account email: a private temp dir, files 0600, deleted at exit).
+Never stored: count_tokens's runs (cut off), NativeOutput's (the answer is a StructuredOutput
+call that ran inside the CLI, not the text pydantic-ai replays), a stream left early, a
+response cut off at max_tokens, a file that doesn't hold the whole response.
+Nothing is left in the CLI's projects/ folder.
 """
 
 import atexit
@@ -43,7 +50,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 
 from pydantic_ai_claude_sdk._mapping import Block, conversation, tool_id
 
@@ -60,6 +67,8 @@ class Plan:
     id: str  # the run's session id (its file: projects/<cwd key>/<id>.jsonl)
     lookup: str | None  # the key of its history, all but the last request (None: no history)
     results: dict[str, Block]  # the last request's tool results, by tool_use_id
+    question: bool = False  # the last request asks something (not only tool results)
+    resumed: bool = False  # the stored session was found
     store: bool = True  # persist the run's session and keep it for the next request
     finished: bool = False  # the run's result came (not stopped early)
 
@@ -82,18 +91,26 @@ def plan(messages: Sequence[ModelMessage], *, store: bool) -> Plan:
         id=str(uuid.uuid4()),
         lookup=key(messages[:-1]),
         results=results,
+        question=isinstance(last, ModelRequest)
+        and any(isinstance(p, UserPromptPart) for p in last.parts),
         store=store,
     )
 
 
+@dataclass
+class _Saved:
+    path: Path
+    start: str | None = None  # the key of the session its last question started from
+
+
 class SessionStore:
     """Saved sessions by the key of the conversation they hold; at most `limit`, the least
-    recently used dropped. Thread-safe: requests run concurrently."""
+    recently used dropped (see the module's docstring). Thread-safe: requests run concurrently."""
 
     def __init__(self, limit: int = LIMIT, directory: Path | None = None) -> None:
         self.limit = limit
         self._directory = directory
-        self._sessions: OrderedDict[str, Path] = OrderedDict()
+        self._sessions: OrderedDict[str, _Saved] = OrderedDict()
         self._held: dict[str, Path] = {}  # run id -> its session, until settled
         self._lock = threading.Lock()
 
@@ -121,12 +138,13 @@ class SessionStore:
         if saved is None:
             return False
         try:
-            text = _patched(saved.read_text(), plan.id, plan.results)
+            text = _patched(saved.path.read_text(), plan.id, plan.results)
         except OSError, ValueError:  # dropped meanwhile, or a broken line
             return False
         if text is None:
             return False
         _write_private(path, text)
+        plan.resumed = True
         return True
 
     def hold(self, plan: Plan, path: Path) -> None:
@@ -148,7 +166,8 @@ class SessionStore:
         self, plan: Plan, messages: Sequence[ModelMessage], response: ModelResponse | None
     ) -> None:
         """Keep the run's held session under the conversation it now holds, if it holds the
-        whole response; drop it otherwise (response None: the request failed)."""
+        whole response; drop it otherwise (response None: the request failed). Kept, it takes
+        the place of the session it resumed, unless the last question started from that one."""
         with self._lock:
             held = self._held.pop(plan.id, None)
         if held is None:
@@ -158,12 +177,22 @@ class SessionStore:
             held.unlink(missing_ok=True)
             return
         with self._lock:
-            dropped = [p for p in [self._sessions.pop(name, None)] if p is not None]
-            self._sessions[name] = held
+            dropped = [self._sessions.pop(name, None)]
+            before = self._sessions.get(plan.lookup or "") if plan.resumed else None
+            start = before.start if before else None
+            if before and plan.question:  # a new question: the one before can't be asked again
+                dropped.append(self._sessions.pop(start or "", None))
+                start = plan.lookup
+            elif before:  # a tool step
+                dropped.append(self._sessions.pop(plan.lookup or "", None))
+            self._sessions[name] = _Saved(held, start)
             while len(self._sessions) > self.limit:
-                dropped.append(self._sessions.popitem(last=False)[1])
-        for path in dropped:
-            path.unlink(missing_ok=True)
+                starts = {s.start for s in self._sessions.values()}
+                oldest = next((k for k in self._sessions if k in starts), None)
+                dropped.append(self._sessions.pop(oldest or next(iter(self._sessions))))
+        for saved in dropped:
+            if saved is not None:
+                saved.path.unlink(missing_ok=True)
 
 
 STORE = SessionStore()
