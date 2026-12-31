@@ -128,7 +128,8 @@ class SessionStore:
 
     def resume(self, plan: Plan, path: Path) -> bool:
         """Write the session stored for the plan's history to `path` as the plan's, its denied
-        tool results replaced by the real ones. False when none is stored or it doesn't fit."""
+        tool results replaced by the real ones. False when none is stored, it doesn't fit, or it
+        can't be written (a full disk): the history is then sent as messages."""
         if plan.lookup is None:
             return False
         with self._lock:
@@ -143,7 +144,15 @@ class SessionStore:
             return False
         if text is None:
             return False
-        _write_private(path, text)
+        try:
+            _write_private(path, text)
+        except OSError as e:
+            _log.warning("Claude Code session not resumed: %s", e)
+            path.unlink(missing_ok=True)  # half of it
+            with self._lock:  # its room, for the session of the run that now sends the history
+                self._sessions.pop(plan.lookup, None)
+            saved.path.unlink(missing_ok=True)
+            return False
         plan.resumed = True
         return True
 

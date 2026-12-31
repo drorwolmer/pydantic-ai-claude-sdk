@@ -5,6 +5,7 @@ broke after the system prompt and every request wrote the whole history to the c
 (live, a 5-request Haiku loop: 32k read / 38k written; resumed, 61k / 10k)."""
 
 import asyncio
+import errno
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserProm
 from pydantic_ai.models import ModelRequestParameters
 
 import pydantic_ai_claude_sdk as claude_code
+from pydantic_ai_claude_sdk import _sessions
 from pydantic_ai_claude_sdk._mapping import PREFIX, STRUCTURED_OUTPUT
 from pydantic_ai_claude_sdk._sessions import SessionStore
 from test_claude_code import (
@@ -152,6 +154,36 @@ def test_a_failed_request_drops_nothing(
     assert _files(sessions) == 1
     asyncio.run(agent.run("Two?", message_history=history))
     assert _ids(fake.calls[-1]["transcript"]) == {1}
+
+
+def test_a_full_disk_is_a_miss(
+    fake: FakeClaudeCode,
+    tmp_path: Path,
+    sessions: SessionStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The session's copy couldn't be written, and the answer failed: no model was asked."""
+    write = _sessions._write_private
+
+    def full(path: Path, text: str) -> None:
+        write(path, text[:10])
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    fake.responses = [[TextBlock("a")], [TextBlock("b")], [TextBlock("c")]]
+    agent = Agent(_model(tmp_path))
+    history = asyncio.run(agent.run("One?")).all_messages()
+    monkeypatch.setattr(_sessions, "_write_private", full)
+    run = asyncio.run(agent.run("Two?", message_history=history))
+    assert run.output == "b"
+    second = fake.calls[1]
+    assert second["resume"] is None
+    assert [e["message"]["content"][0]["text"] for e in second["transcript"]] == [
+        "One?",
+        "a",
+        "Two?",
+    ]
+    assert _left_in_projects(tmp_path) == []
+    assert _files(sessions) == 1  # the run's own; the one that didn't fit made room
 
 
 def test_a_full_store_drops_what_is_kept_for_try_again_first(
