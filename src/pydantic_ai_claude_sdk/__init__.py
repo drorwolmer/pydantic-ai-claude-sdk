@@ -63,6 +63,7 @@ from claude_agent_sdk import (
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 from claude_agent_sdk.types import (
     SyncHookJSONOutput,
+    SystemPromptCustom,
     ThinkingConfigAdaptive,
     ThinkingConfigDisabled,
     ThinkingConfigEnabled,
@@ -620,7 +621,11 @@ class ClaudeCodeModel(Model):
             try:
                 # aclosing: a consumer that stops early (a closed stream, a timeout) ends the
                 # CLI run now, not when the generator is garbage collected
-                run = query(prompt=sent.prompt, options=options, transport=transport)
+                # snapshot=False: a resumed session otherwise keeps the system prompt of its first
+                # request, so an open chat never saw a new date, notice or tool name. The query's
+                # own option: the transport has the prompt itself, in a file, which can't say it.
+                fresh = replace(options, system_prompt=_NOT_RECORDED)
+                run = query(prompt=sent.prompt, options=fresh, transport=transport)
                 run = cast("AsyncGenerator[Any]", run)  # typed AsyncIterator; a generator
                 async with aclosing(run) as messages:
                     async for msg in messages:
@@ -650,6 +655,7 @@ class ClaudeCodeModel(Model):
 
 
 _Message = AssistantMessage | StreamEvent | ResultMessage
+_NOT_RECORDED: SystemPromptCustom = {"type": "custom", "prompt": "", "snapshot": False}
 
 
 class _Transport(SubprocessCLITransport):

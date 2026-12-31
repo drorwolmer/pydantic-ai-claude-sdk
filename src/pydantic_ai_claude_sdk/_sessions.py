@@ -17,7 +17,9 @@ the CLI's sessions, 61k read / 10k written).
   results replaced by the real ones (the last request's);
 - otherwise (a first request, an edited history, another process) the history goes in as
   messages (_mapping.frames), and that session is persisted: the next request hits. So a CLI
-  whose session files change only costs cache hits: this module then finds nothing to resume.
+  whose session files change only costs cache hits: this module then finds nothing to resume;
+- the instructions are always the request's own, not those of the session's first request
+  (`snapshot`: False, the SDK's option). Unchanged, the request starts with the same bytes.
 
 The store keeps the last 64 sessions (they hold the whole conversation and the account email:
 a private temp dir, files 0600, deleted at exit). Never stored: count_tokens's runs (cut off),
