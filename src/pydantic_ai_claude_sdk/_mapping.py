@@ -71,6 +71,8 @@ class ClaudeRequest:
     env: dict[str, str] = field(default_factory=dict)  # this request's CLI env, from settings
     options: dict[str, Any] = field(default_factory=dict)  # ClaudeAgentOptions, from settings
     session: Plan | None = None  # the run's session file: resumed, kept (_sessions)
+    by_reference: bool = False  # tools are loaded by reference (_references)...
+    deferred: set[str] = field(default_factory=set)  # ...these, by their names on the wire
 
     @property
     def names(self) -> dict[str, str]:

@@ -4,6 +4,7 @@ import asyncio
 import atexit
 import os
 import shutil
+import sys
 import tempfile
 import weakref
 from contextlib import AbstractAsyncContextManager, nullcontext
@@ -12,6 +13,7 @@ from functools import cache
 from pathlib import Path
 
 import anyio
+import claude_agent_sdk
 from pydantic_ai._genai_prices import lookup_context_window
 from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.providers import Provider
@@ -147,6 +149,14 @@ class ClaudeCodeConfig:
         return self.directory
 
     @property
+    def bundled(self) -> bool:
+        """The CLI is the one that came with claude-agent-sdk, so of a version these tests ran
+        on; any other (a path, the one on PATH) may be older."""
+        name = "claude.exe" if sys.platform == "win32" else "claude"
+        path = Path(claude_agent_sdk.__file__).parent / "_bundled" / name
+        return self.cli_path is None and path.is_file()
+
+    @property
     def config_dir(self) -> Path:
         """Where the CLI keeps its sessions (CLAUDE_CONFIG_DIR, else ~/.claude)."""
         return self.config_dir_for(self.env)
@@ -221,7 +231,7 @@ class ClaudeCodeProvider(Provider[ClaudeCodeConfig]):
                 **(dict.fromkeys(OTHER_LOGINS, "") if subscription else {}),
                 **({"CLAUDE_CODE_OAUTH_TOKEN": oauth_token} if oauth_token else {}),
                 **(gateway_env(tags) if gateway else {}),
-                "ENABLE_TOOL_SEARCH": "false",  # every tool up front; pydantic-ai does search
+                "ENABLE_TOOL_SEARCH": "false",  # pydantic-ai does search; see _references
                 **QUIET,
                 **(env or {}),
             },
@@ -261,6 +271,9 @@ class ClaudeCodeProvider(Provider[ClaudeCodeConfig]):
                 # mid-conversation system prompt goes as pydantic-ai's own <system> user text
                 supports_inline_system_prompts=False,
                 supports_request_scoped_system_prompts=False,
+                # what such text means is said from the first request on: said when the first one
+                # comes, it changed the system prompt, and the whole prompt was cached again
+                default_framing_announcement="always",
                 # looked up as Anthropic's: under claude-code nothing is found, and
                 # context_window_fraction (history trimming, FallbackModel) went unset
                 context_window=lookup_context_window(model, provider_name="anthropic"),
