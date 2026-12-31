@@ -46,11 +46,12 @@ import threading
 import uuid
 from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, UserPromptPart
+from pydantic_ai.tools import ToolDefinition
 
 from pydantic_ai_claude_sdk._mapping import Block, conversation, tool_id
 
@@ -71,6 +72,8 @@ class Plan:
     resumed: bool = False  # the stored session was found
     store: bool = True  # persist the run's session and keep it for the next request
     finished: bool = False  # the run's result came (not stopped early)
+    # the tools it refers to, by name (_references): a session with a reference needs its tool
+    loaded: dict[str, ToolDefinition] = field(default_factory=dict)
 
 
 def key(messages: Sequence[ModelMessage]) -> str | None:
@@ -101,6 +104,7 @@ def plan(messages: Sequence[ModelMessage], *, store: bool) -> Plan:
 class _Saved:
     path: Path
     start: str | None = None  # the key of the session its last question started from
+    loaded: dict[str, ToolDefinition] = field(default_factory=dict)  # as the plan's
 
 
 class SessionStore:
@@ -125,6 +129,12 @@ class SessionStore:
                 atexit.register(shutil.rmtree, self._directory, ignore_errors=True)
             self._directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             return self._directory
+
+    def loaded(self, plan: Plan) -> dict[str, ToolDefinition] | None:
+        """The tools that the session stored for the plan's history refers to; None: no session."""
+        with self._lock:
+            saved = self._sessions.get(plan.lookup or "")
+        return saved.loaded if saved else None
 
     def resume(self, plan: Plan, path: Path) -> bool:
         """Write the session stored for the plan's history to `path` as the plan's, its denied
@@ -194,7 +204,7 @@ class SessionStore:
                 start = plan.lookup
             elif before:  # a tool step
                 dropped.append(self._sessions.pop(plan.lookup or "", None))
-            self._sessions[name] = _Saved(held, start)
+            self._sessions[name] = _Saved(held, start, plan.loaded)
             while len(self._sessions) > self.limit:
                 starts = {s.start for s in self._sessions.values()}
                 oldest = next((k for k in self._sessions if k in starts), None)

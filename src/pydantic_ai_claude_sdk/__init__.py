@@ -583,7 +583,7 @@ class ClaudeCodeModel(Model):
                 input_schema=mcp_schema(t.parameters_json_schema),
                 handler=_never_called,
             )
-            for t in req.tools
+            for t in [*req.tools, *req.gone]
         ]
         options = dict(req.options)
         extra_args = {"no-session-persistence": None, **options.pop("extra_args", {})}
@@ -763,7 +763,7 @@ def _api_tools(req: ClaudeRequest) -> list[dict[str, Any]]:
             "description": t.description or "",
             "input_schema": mcp_schema(t.parameters_json_schema),
         }
-        for t in req.tools
+        for t in [*req.tools, *req.gone]
     ]
     if output := req.options.get("output_format"):  # NativeOutput's
         description = "Return the final response as structured JSON. Call it once, at the end."

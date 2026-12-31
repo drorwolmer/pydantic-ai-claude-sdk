@@ -23,11 +23,12 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 
 from pydantic_ai_claude_sdk import BOUNDARY, ClaudeCodeModel, _references
-from pydantic_ai_claude_sdk._mapping import PREFIX
+from pydantic_ai_claude_sdk._mapping import PREFIX, wire_name
 from pydantic_ai_claude_sdk._sessions import SessionStore
 from recorder import Block, Recorder, call, recording, refuse, say, think
 from test_claude_code import fresh_sessions  # noqa: F401 - autouse: each test its own store
@@ -201,24 +202,105 @@ def test_a_history_sent_as_messages_keeps_its_references(
     assert _results(api.bodies[-1]) == [_reference("stock"), "12 units"]
 
 
-@pytest.mark.parametrize("lost", [False, True])
-def test_a_tool_that_is_gone_is_not_referred_to(
-    api: Recorder,
-    tmp_path: Path,
-    sessions: SessionStore,
-    lost: bool,
-) -> None:
-    """Its server is down: the API refuses a request that refers to a tool it doesn't have."""
+def test_a_loaded_tool_that_is_gone_stays_in_the_chat(api: Recorder, tmp_path: Path) -> None:
+    """Its server is down, or the person turned it off. Without its description the model took back
+    a right answer it had given with it (Opus 5.6, 3 times in 3)."""
     chat = Chat(api.model(tmp_path))
     _load(api, chat)
-    if lost:
-        sessions._sessions.clear()
+    for up in (False, False, True, False, True):
+        chat.ask("Sure?", params=_params(*["stock"] * up))
+    assert all(map(_continues, api.bodies[:-1], api.bodies[1:], strict=True))
+    stock = [t for b in api.bodies[1:] for t in b["tools"] if t["name"] == PREFIX + "stock"]
+    assert stock == [stock[0]] * 7  # the same definition, up or down
+    assert _results(api.bodies[-1]) == [_reference("stock"), "12 units"]
+
+
+def test_a_call_to_a_tool_that_is_gone_has_its_own_name(api: Recorder, tmp_path: Path) -> None:
+    """The one pydantic-ai knows, so its refusal names the right tool."""
+    chat = Chat(api.model(tmp_path))
+    api.answers = [[call(PREFIX + LOAD)], [say("ok")], [call(PREFIX + wire_name("geo.stock"))]]
+    chat.ask("How many?", params=_params())
+    chat.ask(_returned(chat, _definitions("geo.stock")), params=_params("geo.stock"))
     chat.ask("Sure?", params=_params())
+    assert _returned(chat, "").tool_name == "geo.stock"
+
+
+def test_a_tool_that_is_gone_when_the_history_is_sent(
+    api: Recorder, tmp_path: Path, sessions: SessionStore
+) -> None:
+    """Another process has no definition to send: the return stays as the app wrote it. Once the
+    tool is back it is referred to again."""
+    chat = Chat(api.model(tmp_path))
+    _load(api, chat)
+    sessions._sessions.clear()
+    chat.ask("Sure?", params=_params())
+    assert _offered(api.bodies[-1]) == ([LOAD], [])
+    assert _results(api.bodies[-1]) == [_definitions("stock"), "12 units"]
     chat.ask("And now?", params=_params("stock"))
-    gone, back = api.bodies[-2:]
-    assert _offered(gone) == ([LOAD], [])
-    assert "tool_reference" not in json.dumps(gone["messages"])
-    assert _offered(back) == ([LOAD], ["stock"])
+    chat.ask("Sure?", params=_params("stock"))
+    assert _offered(api.bodies[-2]) == ([LOAD], ["stock"])
+    assert _results(api.bodies[-2]) == [_reference("stock"), "12 units"]
+    assert _continues(api.bodies[-2], api.bodies[-1])
+
+
+def test_a_tool_left_out_on_purpose_is_not_offered(api: Recorder, tmp_path: Path) -> None:
+    """By `tool_choice`: pydantic-ai still has the tool, and would run a call to it."""
+    chat = Chat(api.model(tmp_path))
+    _load(api, chat)
+    chat.messages.append(ModelRequest([UserPromptPart("Sure?")]))
+    settings = ModelSettings(tool_choice=ToolOrOutput([LOAD]))
+    answer = asyncio.run(chat.model.request(chat.messages, settings, _params("stock")))
+    assert _offered(api.bodies[-1]) == ([LOAD], [])
+    chat.messages.append(answer)
+    chat.ask("And now?", params=_params("stock"))  # the session still has the reference
+    assert _continues(api.bodies[-3], api.bodies[-1])
+
+
+@pytest.mark.parametrize("called_before", [True, False])
+def test_a_call_to_a_tool_that_is_gone_does_not_run(
+    api: Recorder, tmp_path: Path, called_before: bool
+) -> None:
+    """pydantic-ai refuses it: the tool isn't one of the run's. The model is told so, and when the
+    tool is back."""
+    ran: list[bool] = []
+    up = True
+    loaded: set[str] = set()
+    tools = FunctionToolset()
+
+    @tools.tool_plain
+    def stock() -> str:
+        """Units on the shelf."""
+        ran.append(up)
+        return "12 units"
+
+    def load() -> str:
+        """Loads a tool."""
+        loaded.add("stock")
+        return _definitions("stock")
+
+    def later(_ctx: RunContext[Any], request: ModelRequestContext) -> ModelRequestContext:
+        params = replace(request.model_request_parameters, may_add_deferred_tools=True)
+        return replace(request, model_request_parameters=params)
+
+    agent = Agent(
+        api.model(tmp_path),
+        toolsets=[tools.filtered(lambda _ctx, tool: up and tool.name in loaded)],
+        tools=[Tool(load, takes_ctx=False)],
+        capabilities=[Hooks(before_model_request=later)],
+    )
+    use = [call(PREFIX + "stock")]
+    first = [[call(PREFIX + "load")], *([use] if called_before else []), [say("12")]]
+    api.answers = [*first, use, [say("It's gone.")], use, [say("12")], use, [say("Gone.")]]
+    history: list[ModelMessage] = []
+    for up in (True, False, True, False):  # noqa: B007 - read by the toolset
+        history = asyncio.run(agent.run("How many?", message_history=history)).all_messages()
+    assert ran == [True] * (1 + called_before)
+    assert all(map(_continues, api.bodies[:-1], api.bodies[1:], strict=True))
+    refused = "Tool 'stock' is no longer available, so it wasn't run."
+    said = json.dumps(api.bodies[-1]["messages"])
+    assert said.count(refused) == 2
+    assert said.count("no longer available: `stock`") == 2
+    assert said.count("now available: `stock`") == 1
 
 
 def test_without_tools_there_is_nothing_to_refer_to(api: Recorder, tmp_path: Path) -> None:

@@ -73,11 +73,13 @@ class ClaudeRequest:
     session: Plan | None = None  # the run's session file: resumed, kept (_sessions)
     by_reference: bool = False  # tools are loaded by reference (_references)...
     deferred: set[str] = field(default_factory=set)  # ...these, by their names on the wire
+    # loaded earlier, and not the request's now: the model only reads their definitions
+    gone: list[ToolDefinition] = field(default_factory=list)
 
     @property
     def names(self) -> dict[str, str]:
-        """The offered tools, by the name Claude Code calls them: pydantic-ai's names."""
-        return {PREFIX + wire_name(t.name): t.name for t in self.tools}
+        """The tools sent, by the name Claude Code calls them: pydantic-ai's names."""
+        return {PREFIX + wire_name(t.name): t.name for t in [*self.tools, *self.gone]}
 
 
 # ------------------------------------------------------------------ names and schemas

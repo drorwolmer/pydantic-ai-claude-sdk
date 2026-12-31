@@ -12,10 +12,16 @@ when it is:
   it, as Claude Code and claude.ai write loaded tools. With other text it stays as it is (a
   reference can't carry it), and the tools it loaded go up front, as any other.
 
-Only tools the request offers are referred to: the API refuses a reference to any other (the CLI
-takes those out of a session it resumes). The first deferred tool of a conversation also adds a
-text before the whole prompt, so a request that may load tools later says so from the start, with
-pydantic-ai's placeholder.
+The API refuses a reference to a tool that isn't in the request, and the CLI takes those out of a
+session it resumes. So a loaded tool that the agent no longer has (its server is down, the person
+turned it off) is still sent, as the conversation's session last had it: the cache holds, and the
+model goes on knowing what it read (without it, it took back a right answer). Only to read:
+pydantic-ai refuses a call to it, as to any tool the run doesn't have. One that `tool_choice` leaves
+out is not sent: pydantic-ai would run a call to that. Nor is one whose session is gone: its return
+then stays as the app wrote it.
+
+The first deferred tool of a conversation also adds a text before the whole prompt, so a request
+that may load tools later says so from the start, with pydantic-ai's placeholder.
 
 It takes the CLI's tool search: without it the CLI takes the references out of the messages, and
 the model would never see the tools. The CLI offers its own `ToolSearch` then (it isn't sent:
@@ -37,9 +43,14 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     ToolSearchReturnPart,
 )
-from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models import (
+    TOOL_AVAILABILITY_ANNOUNCEMENT,
+    ModelRequestParameters,
+    _tool_change_announcement,
+)
 from pydantic_ai.toolsets._deferred_capability_loader import DEFERRED_TOOLS_PLACEHOLDER_NAME
 
+from pydantic_ai_claude_sdk import _sessions
 from pydantic_ai_claude_sdk._mapping import PREFIX, Block, ClaudeRequest, tool_id, wire_name
 
 BUILTIN = "ToolSearch"  # the CLI's own tool: offered when its tool search works
@@ -64,11 +75,16 @@ def refer(
 ) -> None:
     """Make the request load its tools by reference, when it has any to load, now or later."""
     outputs = {t.name for t in params.output_tools}
-    offered = {t.name for t in req.tools} - outputs
+    offered = {t.name: t for t in req.tools if t.name not in outputs}
+    plan = req.session
+    before = _sessions.STORE.loaded(plan) if plan else None
+    has = outputs | {t.name for t in params.function_tools}
+    gone = {name: t for name, t in (before or {}).items() if name not in has}
+    known = offered | gone
     loads = {
         tool_id(part.tool_call_id): names
         for part in _returns(messages)
-        if (names := [n for n in _loaded(part) if n in offered])
+        if (names := [n for n in _loaded(part) if n in known])
     }
     deferred = {name for names in loads.values() for name in names}
     later = params.may_add_deferred_tools or any(
@@ -80,6 +96,12 @@ def refer(
     req.by_reference = True
     req.env["ENABLE_TOOL_SEARCH"] = "true"
     req.deferred = {PREFIX + wire_name(name) for name in deferred}
+    req.gone = [t for name, t in gone.items() if name in deferred]
+    if plan:
+        earlier = {name for part in _returns(messages[:-1]) for name in _loaded(part)}
+        if before is not None and not earlier & offered.keys() <= before.keys():
+            plan.lookup = before = None  # sent while a tool was gone, without its reference
+        plan.loaded = (before or {}) | {name: known[name] for name in deferred}
     results = [b for m in req.history for b in m["message"]["content"]]
     results += req.session.results.values() if req.session else []
     for block in results:
@@ -92,22 +114,30 @@ def refer(
 def without_news(messages: list[ModelMessage]) -> list[ModelMessage]:
     """The messages without pydantic-ai's word that a tool a return loaded is now available: the
     reference says it. On a model without system turns it comes as `<system>` text, and the first
-    of those adds an explanation to the system prompt: the whole prompt was written again."""
+    of those adds an explanation to the system prompt: the whole prompt was written again.
+    That a tool is back after it was gone is news. It is put in words here, since pydantic-ai leaves
+    it out again whenever the tool is gone once more."""
     loaded = {name for part in _returns(messages) for name in _loaded(part)}
+    left: set[str] = set()  # the loaded tools that were gone at some time
     out: list[ModelMessage] = []
     for message in messages:
         if isinstance(message, ModelRequest) and loaded:
-            parts = [_still_news(part, loaded) for part in message.parts]
-            message = replace(message, parts=[p for p in parts if p is not None])  # noqa: PLW2901
+            parts = [p for part in message.parts for p in _news(part, loaded, left)]
+            message = replace(message, parts=parts)  # noqa: PLW2901
         out.append(message)
     return out
 
 
-def _still_news(part: ModelRequestPart, loaded: set[str]) -> ModelRequestPart | None:
-    if not isinstance(part, ToolAvailabilityDeltaPart) or loaded.isdisjoint(part.tools_added):
-        return part
-    left = [name for name in part.tools_added if name not in loaded]
-    return replace(part, tools_added=left) if left or part.tools_removed else None
+def _news(part: ModelRequestPart, loaded: set[str], left: set[str]) -> Iterator[ModelRequestPart]:
+    """What `part` says that a reference doesn't. Adds the tools it removes to `left`."""
+    if not isinstance(part, ToolAvailabilityDeltaPart):
+        yield part
+        return
+    back = [name for name in part.tools_added if name in loaded & left]
+    yield from _tool_change_announcement(TOOL_AVAILABILITY_ANNOUNCEMENT, back)
+    if (added := [n for n in part.tools_added if n not in loaded]) or part.tools_removed:
+        yield replace(part, tools_added=added)
+    left.update(part.tools_removed)
 
 
 def defer(tools: list[Block], deferred: set[str]) -> list[Block]:
