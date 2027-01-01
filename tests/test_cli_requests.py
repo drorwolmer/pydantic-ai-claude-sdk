@@ -233,6 +233,20 @@ def test_a_call_to_a_tool_that_is_gone_keeps_the_name_the_model_gave_it(
     assert [b["name"] for b in blocks if b["type"] == "tool_use"] == [PREFIX + LOAD, wire]
 
 
+def test_a_tool_loaded_with_one_left_out_on_purpose(api: Recorder, tmp_path: Path) -> None:
+    """By `tool_choice`: the session has both references, and the other tool's still counts."""
+    chat = Chat(api.model(tmp_path))
+    api.answers = [[call(PREFIX + LOAD)], [say("ok")]]
+    chat.ask("How many?", params=_params())
+    both = _params("stock", "balance")
+    chat.ask(_returned(chat, _definitions("stock", "balance")), params=both)
+    chat.messages.append(ModelRequest([UserPromptPart("Sure?")]))
+    settings = ModelSettings(tool_choice=ToolOrOutput([LOAD, "stock"]))
+    asyncio.run(chat.model.request(chat.messages, settings, both))
+    assert _offered(api.bodies[-1]) == ([LOAD], ["stock"])
+    assert _results(api.bodies[-1]) == [_reference("stock")]
+
+
 @pytest.mark.parametrize("choice", ["none", None])
 def test_a_request_without_tools_keeps_what_the_chat_loaded(
     api: Recorder, tmp_path: Path, choice: Literal["none"] | None
