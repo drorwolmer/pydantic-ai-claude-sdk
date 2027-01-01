@@ -201,7 +201,10 @@ class ClaudeCodeStreamedResponse(StreamedResponse):
         if name == STRUCTURED_OUTPUT:  # NativeOutput's JSON, as text
             self._native.add(index)
             return []
-        tool_name = self._names.get(name) or name.removeprefix(PREFIX)
+        # a tool the request didn't offer keeps its name on the wire, which no agent has: a hook or
+        # `tool_choice` may have left out one that pydantic-ai still has, and would run
+        name = name if name.startswith(PREFIX) else PREFIX + name
+        tool_name = self._names.get(name, name)
         return list(
             self._parts_manager.handle_tool_call_delta_events(
                 vendor_part_id=index, tool_name=tool_name, args=None, tool_call_id=block.get("id")

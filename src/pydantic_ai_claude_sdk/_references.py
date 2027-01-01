@@ -15,10 +15,10 @@ when it is:
 The API refuses a reference to a tool that isn't in the request, and the CLI takes those out of a
 session it resumes. So a loaded tool that the agent no longer has (its server is down, the person
 turned it off) is still sent, as the conversation's session last had it: the cache holds, and the
-model goes on knowing what it read (without it, it took back a right answer). Only to read:
-pydantic-ai refuses a call to it, as to any tool the run doesn't have. One that `tool_choice` leaves
-out is not sent: pydantic-ai would run a call to that. Nor is one whose session is gone: its return
-then stays as the app wrote it.
+model goes on knowing what it read (without it, it took back a right answer). Only to read: a call
+to a tool the request didn't offer never gets the name pydantic-ai knows it by (_streaming), so it
+is refused even when the agent still has the tool (a hook left it out). One that `tool_choice`
+leaves out is not sent. Nor is one whose session is gone: its return then stays as the app wrote it.
 
 The first deferred tool of a conversation also adds a text before the whole prompt, so a request
 that may load tools later says so from the start, with pydantic-ai's placeholder.
@@ -78,8 +78,8 @@ def refer(
     offered = {t.name: t for t in req.tools if t.name not in outputs}
     plan = req.session
     before = _sessions.STORE.loaded(plan) if plan else None
-    has = outputs | {t.name for t in params.function_tools}
-    gone = {name: t for name, t in (before or {}).items() if name not in has}
+    has = {wire_name(t.name) for t in [*params.function_tools, *params.output_tools]}
+    gone = {name: t for name, t in (before or {}).items() if wire_name(name) not in has}
     known = offered | gone
     loads = {
         tool_id(part.tool_call_id): names

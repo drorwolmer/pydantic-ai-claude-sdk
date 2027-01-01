@@ -12,7 +12,7 @@ from typing import Any
 import claude_agent_sdk
 import pytest
 from pydantic_ai import Agent, RunContext, Tool
-from pydantic_ai.capabilities import Hooks, ToolSearch
+from pydantic_ai.capabilities import Hooks, PrepareTools, ToolSearch
 from pydantic_ai.messages import (
     InstructionPart,
     ModelMessage,
@@ -215,14 +215,108 @@ def test_a_loaded_tool_that_is_gone_stays_in_the_chat(api: Recorder, tmp_path: P
     assert _results(api.bodies[-1]) == [_reference("stock"), "12 units"]
 
 
-def test_a_call_to_a_tool_that_is_gone_has_its_own_name(api: Recorder, tmp_path: Path) -> None:
-    """The one pydantic-ai knows, so its refusal names the right tool."""
+def test_a_call_to_a_tool_that_is_gone_keeps_the_name_the_model_gave_it(
+    api: Recorder, tmp_path: Path, sessions: SessionStore
+) -> None:
+    """Not pydantic-ai's, by which it could run; the same when the history is sent as messages."""
+    chat = Chat(api.model(tmp_path))
+    wire = PREFIX + wire_name("geo.stock")
+    api.answers = [[call(PREFIX + LOAD)], [say("ok")], [call(wire)]]
+    chat.ask("How many?", params=_params())
+    chat.ask(_returned(chat, _definitions("geo.stock")), params=_params("geo.stock"))
+    chat.ask("Sure?", params=_params())
+    assert _returned(chat, "").tool_name == wire
+    sessions._sessions.clear()
+    chat.ask(_returned(chat, "refused"), params=_params())
+    blocks = [b for m in api.bodies[-1]["messages"] for b in m["content"] if type(b) is dict]
+    assert [b["name"] for b in blocks if b["type"] == "tool_use"] == [PREFIX + LOAD, wire]
+
+
+def _chat_with_stock(
+    api: Recorder, tmp_path: Path, off: str = ""
+) -> tuple[list[ModelMessage], Agent[None], list[str]]:
+    """A chat whose `stock` pydantic-ai has no record of: a run stopped right after it was loaded,
+    and the next had it from its first request. Also the agent, with the tool turned off one way,
+    and what ran."""
+    ran: list[str] = []
+
+    def stock() -> str:
+        """Units on the shelf."""
+        ran.append("stock")
+        return "12 units"
+
+    def load() -> str:
+        """Loads a tool."""
+        return _definitions("stock")
+
+    def later(_ctx: RunContext[Any], request: ModelRequestContext) -> ModelRequestContext:
+        params = request.model_request_parameters
+        tools = [t for t in params.function_tools if t.name != "stock" or off != "hook"]
+        params = replace(params, function_tools=tools, may_add_deferred_tools=True)
+        return replace(request, model_request_parameters=params)
+
+    async def prepare(_ctx: RunContext[Any], tools: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [t for t in tools if t.name != "stock" or off != "prepared"]
+
+    agent = Agent(
+        api.model(tmp_path),
+        tools=[Tool(load)],
+        toolsets=[
+            FunctionToolset([Tool(stock)]).filtered(lambda _ctx, _tool: off != "filtered"),
+        ],
+        capabilities=[Hooks(before_model_request=later), PrepareTools(prepare)],
+    )
+    api.answers = [[call(PREFIX + "load")], [say("loaded")], [say("ok")]]
+    way, off = off, ""
+    history = asyncio.run(agent.run("a")).all_messages()[:3]
+    history = asyncio.run(agent.run("go", message_history=history)).all_messages()
+    off = way
+    return history, agent, ran
+
+
+@pytest.mark.parametrize("name", [PREFIX + "stock", "stock"])
+@pytest.mark.parametrize("off", ["hook", "filtered", "prepared", "tool_choice"])
+def test_a_tool_that_was_turned_off_never_runs(
+    api: Recorder, tmp_path: Path, off: str, name: str
+) -> None:
+    """Whichever way: pydantic-ai itself would run a call to one that a hook or `tool_choice` left
+    out of the request, since the agent still has it."""
+    history, agent, ran = _chat_with_stock(api, tmp_path, off)
+    settings = ModelSettings(tool_choice=ToolOrOutput(["load"])) if off == "tool_choice" else None
+    api.answers = [[call(name)], [say("It's off.")]]
+    answer = asyncio.run(agent.run("b", message_history=history, model_settings=settings))
+    assert answer.output == "It's off."
+    assert ran == []
+    *_, refused = _results(api.bodies[-1])
+    assert "stock" in str(refused)
+    assert all(map(_continues, api.bodies[-2:-1], api.bodies[-1:], strict=True))
+
+
+def test_a_new_tool_with_the_name_of_one_that_is_gone(api: Recorder, tmp_path: Path) -> None:
+    """It is the one the model gets, and the one that runs."""
+    history, _, ran = _chat_with_stock(api, tmp_path)
+
+    def stock() -> str:
+        """Another system's."""
+        ran.append("new")
+        return "7"
+
+    agent = Agent(api.model(tmp_path), tools=[Tool(stock), Tool(lambda: "", name="load")])
+    api.answers = [[call(PREFIX + "stock")], [say("7")]]
+    asyncio.run(agent.run("b", message_history=history))
+    assert ran == ["new"]
+    (sent,) = [t for t in api.bodies[-2]["tools"] if t["name"] == PREFIX + "stock"]
+    assert sent["description"] == "Another system's."
+
+
+def test_a_new_tool_with_the_wire_name_of_one_that_is_gone(api: Recorder, tmp_path: Path) -> None:
+    """Two tools of one name: the API refuses them, and a call would reach the new one."""
     chat = Chat(api.model(tmp_path))
     api.answers = [[call(PREFIX + LOAD)], [say("ok")], [call(PREFIX + wire_name("geo.stock"))]]
     chat.ask("How many?", params=_params())
     chat.ask(_returned(chat, _definitions("geo.stock")), params=_params("geo.stock"))
-    chat.ask("Sure?", params=_params())
-    assert _returned(chat, "").tool_name == "geo.stock"
+    chat.ask("Sure?", params=_params(wire_name("geo.stock")))
+    assert _offered(api.bodies[-1]) == ([LOAD, wire_name("geo.stock")], [])
 
 
 def test_a_tool_that_is_gone_when_the_history_is_sent(
@@ -296,7 +390,7 @@ def test_a_call_to_a_tool_that_is_gone_does_not_run(
         history = asyncio.run(agent.run("How many?", message_history=history)).all_messages()
     assert ran == [True] * (1 + called_before)
     assert all(map(_continues, api.bodies[:-1], api.bodies[1:], strict=True))
-    refused = "Tool 'stock' is no longer available, so it wasn't run."
+    refused = "Unknown tool name: 'mcp__pyai__stock'."
     said = json.dumps(api.bodies[-1]["messages"])
     assert said.count(refused) == 2
     assert said.count("no longer available: `stock`") == 2
