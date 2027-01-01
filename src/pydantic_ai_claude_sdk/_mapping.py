@@ -71,10 +71,15 @@ class ClaudeRequest:
     env: dict[str, str] = field(default_factory=dict)  # this request's CLI env, from settings
     options: dict[str, Any] = field(default_factory=dict)  # ClaudeAgentOptions, from settings
     session: Plan | None = None  # the run's session file: resumed, kept (_sessions)
+    by_reference: bool = False  # tools are loaded by reference (_references)...
+    deferred: set[str] = field(default_factory=set)  # ...these, by their names on the wire
+    # loaded earlier, and not the request's now: the model only reads their definitions
+    gone: list[ToolDefinition] = field(default_factory=list)
 
     @property
     def names(self) -> dict[str, str]:
-        """The offered tools, by the name Claude Code calls them: pydantic-ai's names."""
+        """The offered tools, by the name Claude Code calls them: pydantic-ai's names. Not the
+        gone ones: pydantic-ai may still have one, and would run a call to it by its name."""
         return {PREFIX + wire_name(t.name): t.name for t in self.tools}
 
 
@@ -102,6 +107,12 @@ def wire_name(tool_name: str) -> str:
     """A tool's name as offered to Claude Code. The CLI rewrites an MCP tool's name to
     [a-zA-Z0-9_-] (geo.lookup comes back as geo_lookup), so it is cleaned here and mapped back."""
     return _clean(tool_name)
+
+
+def sent_name(tool_name: str) -> str:
+    """The name of a call in the history. One to a tool that wasn't offered kept the name Claude
+    Code called it (_streaming)."""
+    return tool_name if tool_name.startswith(PREFIX) else PREFIX + wire_name(tool_name)
 
 
 def mcp_schema(schema: dict[str, Any]) -> dict[str, Any]:
@@ -241,7 +252,7 @@ def response_blocks(message: ModelResponse) -> list[Block]:
                     {
                         "type": "tool_use",
                         "id": tool_id(part.tool_call_id),
-                        "name": PREFIX + wire_name(part.tool_name),
+                        "name": sent_name(part.tool_name),
                         "input": part.args_as_dict(),
                     }
                 )

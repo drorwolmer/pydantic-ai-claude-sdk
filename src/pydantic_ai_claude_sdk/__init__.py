@@ -16,7 +16,9 @@ one request is one Claude Code run stopped after its first model call:
   tool calls and results reach the model as real tool_use / tool_result blocks, not as text;
 - for the prompt cache, the next request resumes a copy of the CLI's own saved session of
   this one instead (what the CLI added to the request is then sent again byte for byte), with
-  the real tool results swapped in (_sessions). Nothing is left in the CLI's projects/ folder.
+  the real tool results swapped in (_sessions). Nothing is left in the CLI's projects/ folder;
+- also for the cache, a tool the conversation loaded goes by reference, not at the front of the
+  prompt (_references), and static instructions are cached apart from dynamic ones (BOUNDARY).
 
 Supported: streaming (every request streams: --include-partial-messages), NativeOutput (Claude
 Code's --json-schema), images, PDFs and text documents in prompts and tool returns, signed
@@ -37,9 +39,11 @@ import logging
 import os
 import tempfile
 import warnings
-from collections.abc import AsyncGenerator, Generator, Mapping
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, replace
+from functools import partial
+from itertools import takewhile
 from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
 
@@ -63,6 +67,7 @@ from claude_agent_sdk import (
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 from claude_agent_sdk.types import (
     SyncHookJSONOutput,
+    SystemPromptCustom,
     ThinkingConfigAdaptive,
     ThinkingConfigDisabled,
     ThinkingConfigEnabled,
@@ -76,11 +81,12 @@ from pydantic_ai.exceptions import (
     UnsupportedSettingWarning,
     UserError,
 )
-from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.messages import InstructionPart, ModelMessage, ModelResponse
 from pydantic_ai.models import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _instruction_parts_of,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
 )
 from pydantic_ai.models._anthropic_sampling import drop_conflicting_sampling_settings
@@ -100,7 +106,7 @@ from pydantic_ai.settings import CacheSetting, ModelSettings, ThinkingLevel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
-from pydantic_ai_claude_sdk import _response, _sessions
+from pydantic_ai_claude_sdk import _references, _response, _sessions
 from pydantic_ai_claude_sdk._mapping import (
     PREFIX,
     SERVER,
@@ -134,6 +140,10 @@ ISOLATE = (
     "describe the computer, not the world you are in. Never use, repeat or mention any of "
     "them; take dates, names and facts only from the instructions below and the conversation."
 )
+
+# A line that splits the system prompt in two, each part cached on its own ("Cache the static part
+# of a custom prompt" in the Agent SDK's docs; from 2.1.275). The CLI takes the line out.
+BOUNDARY = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 
@@ -233,7 +243,10 @@ class ClaudeCodeModel(Model):
         model_request_parameters: ModelRequestParameters | None = None,
     ) -> list[ModelMessage]:
         """A `<system-reminder>` that a user, a tool or a file wrote gets pydantic-ai's note
-        saying who wrote it: the CLI adds its own, which the model takes as the client's."""
+        saying who wrote it: the CLI adds its own, which the model takes as the client's. A tool
+        loaded by reference needs no announcement (_references)."""
+        if self._takes_references:
+            messages = _references.without_news(messages)
         with noting_transport_tags(("system-reminder",)):
             return super().prepare_messages(messages, model_request_parameters)
 
@@ -272,10 +285,11 @@ class ClaudeCodeModel(Model):
     ) -> AsyncGenerator[ClaudeCodeStreamedResponse]:
         check_allow_model_requests()
         model_settings, params = self.prepare_request(model_settings, model_request_parameters)
-        req = self._prepare(messages, model_settings, params)
+        prepare = partial(self._prepare, messages, model_settings, params)
+        req = prepare()
         timeout = (model_settings or {}).get("timeout")
         clock = Clock(timeout if isinstance(timeout, int | float) else None)
-        stream = self._messages(req, clock)
+        stream = self._messages(req, prepare, clock)
         response = ClaudeCodeStreamedResponse(
             model_request_parameters=params,
             _model_name=self._model_name,
@@ -292,10 +306,12 @@ class ClaudeCodeModel(Model):
             yield response
             done = True
         finally:
-            await stream.aclose()  # the run's session file is held by now (_files)
-            if req.session is not None:  # kept for the next request, or dropped
-                kept = response.get() if done else None
-                _sessions.STORE.settle(req.session, messages, kept)
+            try:  # an anyio scope that was cancelled raises here
+                await stream.aclose()
+            finally:  # the run's session file is held by now (_files)
+                if req.session is not None:  # kept for the next request, or dropped
+                    kept = response.get() if done else None
+                    _sessions.STORE.settle(req.session, messages, kept)
 
     def _caching_not_enabled(self, model_settings: ModelSettings | None) -> bool:
         """Never: the CLI caches the system prompt and history by itself (prompt-cache health
@@ -316,13 +332,17 @@ class ClaudeCodeModel(Model):
         UsageLimits(count_tokens_before_request=True)."""
         check_allow_model_requests()
         model_settings, params = self.prepare_request(model_settings, model_request_parameters)
-        req = self._prepare(messages, model_settings, params)
-        req.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = "1"  # in case the stop comes late
-        req.options.update(thinking={"type": "disabled"}, effort=None)
-        if req.session is not None:  # resumed as the request will be; its cut-off run not kept
-            req.session.store = False
+
+        def prepare() -> ClaudeRequest:
+            req = self._prepare(messages, model_settings, params)
+            req.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = "1"  # in case the stop comes late
+            req.options.update(thinking={"type": "disabled"}, effort=None)
+            if req.session is not None:  # resumed as the request will be; its cut-off run not kept
+                req.session.store = False
+            return req
+
         raw: dict[str, Any] | None = None
-        stream = self._messages(req)
+        stream = self._messages(prepare(), prepare)
         async with aclosing(stream):
             async for msg in stream:
                 if isinstance(msg, StreamEvent) and msg.event.get("type") == "message_start":
@@ -347,19 +367,19 @@ class ClaudeCodeModel(Model):
         settings: ModelSettings | None,
         params: ModelRequestParameters,
     ) -> ClaudeRequest:
-        from pydantic_ai._instrumentation import get_instructions  # noqa: PLC0415
-
         s: ClaudeCodeModelSettings = dict(settings or {})  # ty: ignore[invalid-assignment]
         config = self._provider.client
-        req = to_claude(
-            messages,
-            instructions=get_instructions(messages, params),
-            model=self._model_name,
-        )
+        req = self._request(messages, params)
         # an explicit forced tool_choice raises, as pydantic-ai's contract says; one it
         # inferred itself (an output tool's) only narrows the offered tools
         support_tool_forcing(self.model_name, settings, FORCING_UNSUPPORTED_REASON)
         req.tools = _offered_tools(settings, params)
+        # NativeOutput's answer is a StructuredOutput call that ran inside the CLI: its session
+        # isn't the conversation pydantic-ai replays, so it isn't kept
+        req.session = _sessions.plan(messages, store=params.output_mode != "native")
+        req.session.loaded = _sessions.STORE.loaded(req.session) or {}
+        if self._loads_by_reference(s):
+            _references.refer(req, messages, params)
         if s.get("claude_code_isolate", True):
             req.system = f"{ISOLATE}\n\n{req.system}"
         if not params.allow_text_output and req.tools:
@@ -404,10 +424,38 @@ class ClaudeCodeModel(Model):
             req.env["ANTHROPIC_CUSTOM_HEADERS"] = "\n".join(
                 [*lines, *(f"{k}: {v}" for k, v in headers.items())]
             )
-        # NativeOutput's answer is a StructuredOutput call that ran inside the CLI: its session
-        # isn't the conversation pydantic-ai replays, so it isn't kept
-        req.session = _sessions.plan(messages, store=params.output_mode != "native")
         return req
+
+    def _request(
+        self, messages: list[ModelMessage], params: ModelRequestParameters
+    ) -> ClaudeRequest:
+        """The messages and the system prompt: what every conversation of the agent shares (its
+        literal instructions, which pydantic-ai puts first), then the rest (the person, the
+        date), apart when the CLI can."""
+        parts = _instruction_parts_of(messages, params) or []
+        shared = list(takewhile(lambda part: not part.dynamic, parts))
+        own = InstructionPart.join(parts[len(shared) :])
+        req = to_claude(messages, instructions=InstructionPart.join(shared), model=self._model_name)
+        if own:
+            apart = req.system and self._provider.client.bundled and BOUNDARY not in req.system
+            req.system = "\n\n".join(p for p in (req.system, BOUNDARY if apart else "", own) if p)
+        return req
+
+    def _loads_by_reference(self, settings: ClaudeCodeModelSettings) -> bool:
+        """Unless the caller sets the request's `tools` itself."""
+        body = cast("dict[str, Any]", settings.get("extra_body") or {})
+        return self._takes_references and "tools" not in body
+
+    @property
+    def _takes_references(self) -> bool:
+        """The model takes tools by reference (those AnthropicModel sends them to), and the CLI
+        hasn't said it can't."""
+        by_reference = self.profile.get("tool_addition_mode") == "by_reference"
+        return by_reference and self._cli not in _references.UNSUPPORTED
+
+    @property
+    def _cli(self) -> tuple[str | None, str]:
+        return self._provider.client.cli_path, self._model_name
 
     def _thinking(
         self,
@@ -462,14 +510,16 @@ class ClaudeCodeModel(Model):
         - `parallel_tool_calls=False`, as the API's tool_choice;
         - web search: the API's own server tool. The body's `tools` replace the CLI's, so its
           tools are listed with it;
+        - tools loaded by reference (_references), marked so;
         - temperature, top_p and top_k, for the older models that still take them.
         A field of the caller's own `extra_body` wins."""
         extra: dict[str, Any] = {}
         search = [t for t in params.native_tools if isinstance(t, WebSearchTool)]
         if resolve_tool_choice(settings, params) == "none":
             search = []
-        if search:
-            extra["tools"] = [*_api_tools(req), *(_api_search(t) for t in search)]
+        if search or req.by_reference:
+            tools = [*_api_tools(req), *(_api_search(t) for t in search)]
+            extra["tools"] = _references.defer(tools, req.deferred) if req.by_reference else tools
         if settings.get("parallel_tool_calls") is False and (req.tools or search):
             extra["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
         sampling = self._sampling(settings, params)
@@ -536,14 +586,14 @@ class ClaudeCodeModel(Model):
                 input_schema=mcp_schema(t.parameters_json_schema),
                 handler=_never_called,
             )
-            for t in req.tools
+            for t in [*req.tools, *req.gone]
         ]
         options = dict(req.options)
         extra_args = {"no-session-persistence": None, **options.pop("extra_args", {})}
         return ClaudeAgentOptions(
             model=self._model_name,
             system_prompt=req.system,
-            tools=[],
+            tools=[_references.BUILTIN] if req.by_reference else [],
             mcp_servers={SERVER: create_sdk_mcp_server(SERVER, tools=tools)} if tools else {},
             strict_mcp_config=True,
             # prompts as written: the CLI otherwise expands `@/a/path` in one into that file's
@@ -598,7 +648,28 @@ class ClaudeCodeModel(Model):
             for p in paths:
                 p.unlink(missing_ok=True)
 
-    async def _messages(  # noqa: PLR0912
+    async def _messages(
+        self,
+        req: ClaudeRequest,
+        prepare: Callable[[], ClaudeRequest],
+        clock: Clock | None = None,
+    ) -> AsyncGenerator[_Message]:
+        """The run's messages (_run). A CLI that can't load tools by reference says so before any
+        answer: the request is then prepared again (`req` becomes it), as are all after it, with
+        every tool up front."""
+        try:
+            async with aclosing(self._run(req, clock)) as run:
+                async for message in run:
+                    yield message
+        except _references.Unsupported:
+            _log.warning("This Claude Code has no tool search: each loaded tool is sent up front")
+            _references.UNSUPPORTED.add(self._cli)
+            vars(req).update(vars(prepare()))
+            async with aclosing(self._run(req, clock)) as run:
+                async for message in run:
+                    yield message
+
+    async def _run(  # noqa: PLR0912
         self, req: ClaudeRequest, clock: Clock | None = None
     ) -> AsyncGenerator[_Message]:
         """The run's top-level messages (assistant, stream events) and, last, its result.
@@ -620,7 +691,11 @@ class ClaudeCodeModel(Model):
             try:
                 # aclosing: a consumer that stops early (a closed stream, a timeout) ends the
                 # CLI run now, not when the generator is garbage collected
-                run = query(prompt=sent.prompt, options=options, transport=transport)
+                # snapshot=False: a resumed session otherwise keeps the system prompt of its first
+                # request, so an open chat never saw a new date, notice or tool name. The query's
+                # own option: the transport has the prompt itself, in a file, which can't say it.
+                fresh = replace(options, system_prompt=_NOT_RECORDED)
+                run = query(prompt=sent.prompt, options=fresh, transport=transport)
                 run = cast("AsyncGenerator[Any]", run)  # typed AsyncIterator; a generator
                 async with aclosing(run) as messages:
                     async for msg in messages:
@@ -634,6 +709,12 @@ class ClaudeCodeModel(Model):
                             if req.session is not None:  # the run went to its end
                                 req.session.finished = True
                         elif isinstance(msg, SystemMessage):
+                            offered = msg.data.get("tools") or []
+                            lacks = msg.subtype == "init" and _references.BUILTIN not in offered
+                            if req.by_reference and lacks:
+                                if req.session is not None:  # nothing to keep of this run
+                                    req.session.store = False
+                                raise _references.Unsupported
                             refused = _response.login_refused(self._model_name, msg)
                             if refused is not None:
                                 raise refused
@@ -650,6 +731,7 @@ class ClaudeCodeModel(Model):
 
 
 _Message = AssistantMessage | StreamEvent | ResultMessage
+_NOT_RECORDED: SystemPromptCustom = {"type": "custom", "prompt": "", "snapshot": False}
 
 
 class _Transport(SubprocessCLITransport):
@@ -684,7 +766,7 @@ def _api_tools(req: ClaudeRequest) -> list[dict[str, Any]]:
             "description": t.description or "",
             "input_schema": mcp_schema(t.parameters_json_schema),
         }
-        for t in req.tools
+        for t in [*req.tools, *req.gone]
     ]
     if output := req.options.get("output_format"):  # NativeOutput's
         description = "Return the final response as structured JSON. Call it once, at the end."

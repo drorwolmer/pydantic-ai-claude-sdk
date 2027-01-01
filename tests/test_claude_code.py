@@ -122,7 +122,8 @@ class FakeClaudeCode:
         self.result: ResultMessage | None = None  # the result of a successful run, if not _result
         self.incomplete = False  # save the session without its tool results (a CLI cut off)
 
-    def __call__(self, *, prompt: Any, options: Any, transport: Any = None) -> Any:
+    def __call__(self, *, prompt: Any, options: Any, transport: Any) -> Any:
+        options = transport._options  # the CLI's command line; the query's differ in the prompt
         server = options.mcp_servers.get(claude_sdk.SERVER)
         tools = server["tools"] if server else []
         projects = Path(options.env["CLAUDE_CONFIG_DIR"]) / "projects"

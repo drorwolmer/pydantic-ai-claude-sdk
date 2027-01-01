@@ -185,6 +185,8 @@ and the account's email. Turn it off when your agent should see them.
 | `NativeOutput` | Through Claude Code's `--json-schema` |
 | Message history | Earlier tool calls and results replayed as real blocks; history from other Anthropic models works |
 | Prompt caching | On by default and carried across requests, for 5 minutes; `cache="1h"` keeps it an hour (better for a person who answers slowly; writes cost more), `cache=False` turns it off |
+| Tools loaded mid-conversation | Sent by reference, so the cached prompt stays: those `ToolSearch` found, or that a tool of yours returned as a `<functions>` block (`_references.py`). With such a tool, set `may_add_deferred_tools` on the request parameters, or the first load writes the prompt again. One the agent no longer has (its server is down) stays known to the model from the saved session; a call to it is refused, never run (by pydantic-ai, as an unknown tool: each refusal uses one of the run's retries). On a CLI without tool search, sent up front |
+| Changing instructions | Every request gets the current ones. Literal instructions are cached apart from dynamic ones, so conversations share them; `InstructionPart(..., on_change="append")` says a change in the conversation, and the cache holds |
 | Images, PDFs, text files | In prompts and in tool returns |
 | Thinking | `thinking=` levels mapped like pydantic-ai's Anthropic model; signed thinking replayed in history; `thinking=False` really disables it; `thinking_summary` shows or hides its text |
 | `max_tokens`, `timeout`, `stop_sequences`, `extra_headers`, `extra_body`, `max_retries` | Mapped to the CLI's env or request body |
@@ -222,12 +224,14 @@ end, the same as `claude -p` itself.
 
 ```bash
 uv sync
-uv run pytest              # fake CLI, no network, no login (~6 s)
+uv run pytest              # no network, no login (~25 s)
 uv run ruff check . && uv run ruff format --check . && uv run ty check
 ```
 
 `claude-agent-sdk` and `pydantic-ai-slim` are pinned to narrow ranges because a few of their
-private modules are used. Widen a pin only after the tests pass on the new version.
+private modules are used. Widen a pin only after the tests pass on the new version:
+`tests/test_cli_requests.py` records what the real, bundled CLI sends, and is the only one to
+notice a CLI that changed its requests.
 
 ## License
 

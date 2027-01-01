@@ -5,6 +5,7 @@ broke after the system prompt and every request wrote the whole history to the c
 (live, a 5-request Haiku loop: 32k read / 38k written; resumed, 61k / 10k)."""
 
 import asyncio
+import errno
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +13,12 @@ import pytest
 from claude_agent_sdk import TextBlock, ThinkingBlock, ToolUseBlock
 from pydantic import BaseModel
 from pydantic_ai import Agent, NativeOutput
+from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import ModelRequestParameters
 
 import pydantic_ai_claude_sdk as claude_code
+from pydantic_ai_claude_sdk import _sessions
 from pydantic_ai_claude_sdk._mapping import PREFIX, STRUCTURED_OUTPUT
 from pydantic_ai_claude_sdk._sessions import SessionStore
 from test_claude_code import (
@@ -109,6 +112,94 @@ def test_the_store_keeps_the_last_sessions(
     assert len(list(sessions.directory.iterdir())) == 2
 
 
+def _files(sessions: SessionStore) -> int:
+    count = len(list(sessions.directory.iterdir()))
+    assert count == len(sessions)
+    return count
+
+
+def test_a_chat_keeps_its_latest_session_and_its_last_questions(
+    fake: FakeClaudeCode, tmp_path: Path, sessions: SessionStore
+) -> None:
+    """One for each request of each chat filled the store: with 15 people half the follow-ups
+    missed, and each holds the whole conversation (13 MB with a 10 MB PDF)."""
+    answers = [[CALL], [TextBlock("Rome.")]]
+    fake.responses = [*answers, *answers, *answers, [TextBlock("Rome!")]]
+    agent = _city_agent(_model(tmp_path))
+    asked: list[Any] = [[]]
+    kept: list[int] = []
+    for question in ("One?", "Two?", "Three?"):
+        run = asyncio.run(agent.run(question, message_history=asked[-1]))
+        asked.append(run.all_messages())
+        kept.append(_files(sessions))
+    assert kept == [1, 2, 2]
+    assert all(call["resume"] for call in fake.calls[1:])
+    # "Try again": the last question, from where it started
+    asyncio.run(agent.run("Three?", message_history=asked[-2]))
+    assert _ids(fake.calls[-1]["transcript"]) == {1, 2, 3, 4}
+    # an older question isn't kept: its history is sent
+    fake.responses.append([TextBlock("Rome?")])
+    asyncio.run(agent.run("Two?", message_history=asked[-3]))
+    assert _ids(fake.calls[-1]["transcript"]) == {None}
+
+
+def test_a_failed_request_drops_nothing(
+    fake: FakeClaudeCode, tmp_path: Path, sessions: SessionStore
+) -> None:
+    fake.responses = [[TextBlock("a")], _result("error", is_error=True), [TextBlock("b")]]
+    agent = Agent(_model(tmp_path))
+    history = asyncio.run(agent.run("One?")).all_messages()
+    with pytest.raises(ModelAPIError):
+        asyncio.run(agent.run("Two?", message_history=history))
+    assert _files(sessions) == 1
+    asyncio.run(agent.run("Two?", message_history=history))
+    assert _ids(fake.calls[-1]["transcript"]) == {1}
+
+
+def test_a_full_disk_is_a_miss(
+    fake: FakeClaudeCode,
+    tmp_path: Path,
+    sessions: SessionStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The session's copy couldn't be written, and the answer failed: no model was asked."""
+    write = _sessions._write_private
+
+    def full(path: Path, text: str) -> None:
+        write(path, text[:10])
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    fake.responses = [[TextBlock("a")], [TextBlock("b")], [TextBlock("c")]]
+    agent = Agent(_model(tmp_path))
+    history = asyncio.run(agent.run("One?")).all_messages()
+    monkeypatch.setattr(_sessions, "_write_private", full)
+    run = asyncio.run(agent.run("Two?", message_history=history))
+    assert run.output == "b"
+    second = fake.calls[1]
+    assert second["resume"] is None
+    assert [e["message"]["content"][0]["text"] for e in second["transcript"]] == [
+        "One?",
+        "a",
+        "Two?",
+    ]
+    assert _left_in_projects(tmp_path) == []
+    assert _files(sessions) == 1  # the run's own; the one that didn't fit made room
+
+
+def test_a_full_store_drops_what_is_kept_for_try_again_first(
+    fake: FakeClaudeCode, tmp_path: Path, sessions: SessionStore
+) -> None:
+    sessions.limit = 2
+    fake.responses = [[TextBlock(str(n))] for n in range(4)]
+    agent = Agent(_model(tmp_path))
+    other = asyncio.run(agent.run("Another chat")).all_messages()
+    chat = asyncio.run(agent.run("One?")).all_messages()
+    asyncio.run(agent.run("Two?", message_history=chat))
+    assert _files(sessions) == 2
+    asyncio.run(agent.run("More", message_history=other))  # the least recently used, still there
+    assert _ids(fake.calls[-1]["transcript"]) == {1}
+
+
 def test_count_tokens_keeps_no_session(
     fake: FakeClaudeCode, tmp_path: Path, sessions: SessionStore
 ) -> None:
@@ -178,7 +269,7 @@ def test_kept_sessions_are_private(
     asyncio.run(_city_agent(_model(tmp_path)).run("Where is the Colosseum?"))
     assert sessions.directory.stat().st_mode & 0o777 == 0o700
     modes = {p.stat().st_mode & 0o777 for p in sessions.directory.iterdir()}
-    assert (len(sessions), modes) == (2, {0o600})
+    assert (len(sessions), modes) == (1, {0o600})
     assert fake.calls[1]["mode"] == 0o600  # the copy resumed
     assert SessionStore().directory.stat().st_mode & 0o777 == 0o700
 
