@@ -271,6 +271,18 @@ def test_a_tool_loaded_with_one_that_is_gone(
     assert _continues(api.bodies[-3], api.bodies[-2])  # resumed meanwhile
 
 
+def test_a_store_that_cannot_be_made(
+    api: Recorder, tmp_path: Path, sessions: SessionStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A full disk, say: the answer still comes, and the run's session file goes."""
+    (tmp_path / "file").touch()
+    monkeypatch.setattr(sessions, "_directory", tmp_path / "file" / "store")
+    chat = Chat(api.model(tmp_path))
+    chat.ask("Hi")
+    assert len(sessions) == 0
+    assert not list((tmp_path / "config" / "projects").rglob("*.jsonl"))
+
+
 def _chat_with_stock(
     api: Recorder, tmp_path: Path, off: str = ""
 ) -> tuple[list[ModelMessage], Agent[None], list[str]]:

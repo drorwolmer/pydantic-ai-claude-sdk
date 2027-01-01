@@ -170,11 +170,15 @@ class SessionStore:
         """The run's session file, once the CLI has stopped: into the store until settled."""
         if not plan.store or not path.exists():
             return
-        held = self.directory / f"{plan.id}.jsonl"
+        try:
+            held = self.directory / f"{plan.id}.jsonl"
+        except OSError as e:  # not kept: the next request sends its history
+            _log.warning("Claude Code session not kept: %s", e)
+            return
         try:
             shutil.move(path, held)
             held.chmod(0o600)
-        except OSError as e:  # not kept: the next request sends its history
+        except OSError as e:
             _log.warning("Claude Code session not kept: %s", e)
             held.unlink(missing_ok=True)
             return
