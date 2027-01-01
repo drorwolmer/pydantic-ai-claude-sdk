@@ -7,7 +7,7 @@ import json
 from collections.abc import Generator
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import claude_agent_sdk
 import pytest
@@ -230,6 +230,22 @@ def test_a_call_to_a_tool_that_is_gone_keeps_the_name_the_model_gave_it(
     chat.ask(_returned(chat, "refused"), params=_params())
     blocks = [b for m in api.bodies[-1]["messages"] for b in m["content"] if type(b) is dict]
     assert [b["name"] for b in blocks if b["type"] == "tool_use"] == [PREFIX + LOAD, wire]
+
+
+@pytest.mark.parametrize("choice", ["none", None])
+def test_a_request_without_tools_keeps_what_the_chat_loaded(
+    api: Recorder, tmp_path: Path, choice: Literal["none"] | None
+) -> None:
+    """Its session replaces the one that knew `stock`, which is gone after it."""
+    chat = Chat(api.model(tmp_path))
+    _load(api, chat)
+    chat.messages.append(ModelRequest([UserPromptPart("Sum it up.")]))
+    params = _params("stock") if choice else ModelRequestParameters()
+    settings = ModelSettings(tool_choice=choice) if choice else None
+    chat.messages.append(asyncio.run(chat.model.request(chat.messages, settings, params)))
+    chat.ask("Sure?", params=_params())
+    assert _offered(api.bodies[-1]) == ([LOAD], ["stock"])
+    assert _results(api.bodies[-1]) == [_reference("stock"), "12 units"]
 
 
 def _chat_with_stock(

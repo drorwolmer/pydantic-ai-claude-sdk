@@ -375,6 +375,7 @@ class ClaudeCodeModel(Model):
         # NativeOutput's answer is a StructuredOutput call that ran inside the CLI: its session
         # isn't the conversation pydantic-ai replays, so it isn't kept
         req.session = _sessions.plan(messages, store=params.output_mode != "native")
+        req.session.loaded = _sessions.STORE.loaded(req.session) or {}
         if self._loads_by_reference(s):
             _references.refer(req, messages, params)
         if s.get("claude_code_isolate", True):
