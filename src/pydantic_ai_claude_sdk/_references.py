@@ -81,10 +81,13 @@ def refer(
     has = {wire_name(t.name) for t in [*params.function_tools, *params.output_tools]}
     gone = {name: t for name, t in (before or {}).items() if wire_name(name) not in has}
     known = offered | gone
+    earlier = set(before or {})
     loads = {
         tool_id(part.tool_call_id): names
         for part in _returns(messages)
         if (names := [n for n in _loaded(part) if n in known])
+        # its other tools' definitions are only in its text, unless the session has the references
+        and (len(names) == len(_loaded(part)) or not earlier.isdisjoint(names))
     }
     deferred = {name for names in loads.values() for name in names}
     later = params.may_add_deferred_tools or any(
@@ -98,8 +101,8 @@ def refer(
     req.deferred = {PREFIX + wire_name(name) for name in deferred}
     req.gone = [t for name, t in gone.items() if name in deferred]
     if plan:
-        earlier = {name for part in _returns(messages[:-1]) for name in _loaded(part)}
-        if before is not None and not earlier & offered.keys() <= before.keys():
+        ids = [tool_id(part.tool_call_id) for part in _returns(messages[:-1])]
+        if before is not None and not {n for i in ids for n in loads.get(i, ())} <= earlier:
             plan.lookup = before = None  # sent while a tool was gone, without its reference
         plan.loaded = (before or {}) | {name: known[name] for name in deferred}
     results = [b for m in req.history for b in m["message"]["content"]]

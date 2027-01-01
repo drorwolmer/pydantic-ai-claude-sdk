@@ -248,6 +248,29 @@ def test_a_request_without_tools_keeps_what_the_chat_loaded(
     assert _results(api.bodies[-1]) == [_reference("stock"), "12 units"]
 
 
+def test_a_tool_loaded_with_one_that_is_gone(
+    api: Recorder, tmp_path: Path, sessions: SessionStore
+) -> None:
+    """Without a session there is no definition to refer to, and a reference to one of them would
+    take the other's out of the chat: the return stays as the app wrote it until both are back."""
+    chat = Chat(api.model(tmp_path))
+    api.answers = [[call(PREFIX + LOAD)], [say("ok")]]
+    chat.ask("How many?", params=_params())
+    both = _definitions("stock", "balance")
+    chat.ask(_returned(chat, both), params=_params("stock", "balance"))
+    sessions._sessions.clear()
+    chat.ask("Sure?", params=_params("stock"))
+    chat.ask("Sure?", params=_params("stock"))
+    chat.ask("Sure?", params=_params("stock", "balance"))
+    assert [_results(b) for b in api.bodies[-3:]] == [
+        [both],
+        [both],
+        [[*_reference("stock"), *_reference("balance")]],
+    ]
+    assert _offered(api.bodies[-2]) == ([LOAD, "stock"], [])
+    assert _continues(api.bodies[-3], api.bodies[-2])  # resumed meanwhile
+
+
 def _chat_with_stock(
     api: Recorder, tmp_path: Path, off: str = ""
 ) -> tuple[list[ModelMessage], Agent[None], list[str]]:
