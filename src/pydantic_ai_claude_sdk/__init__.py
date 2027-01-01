@@ -306,10 +306,12 @@ class ClaudeCodeModel(Model):
             yield response
             done = True
         finally:
-            await stream.aclose()  # the run's session file is held by now (_files)
-            if req.session is not None:  # kept for the next request, or dropped
-                kept = response.get() if done else None
-                _sessions.STORE.settle(req.session, messages, kept)
+            try:  # an anyio scope that was cancelled raises here
+                await stream.aclose()
+            finally:  # the run's session file is held by now (_files)
+                if req.session is not None:  # kept for the next request, or dropped
+                    kept = response.get() if done else None
+                    _sessions.STORE.settle(req.session, messages, kept)
 
     def _caching_not_enabled(self, model_settings: ModelSettings | None) -> bool:
         """Never: the CLI caches the system prompt and history by itself (prompt-cache health

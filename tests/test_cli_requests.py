@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
+import anyio
 import claude_agent_sdk
 import pytest
 from pydantic_ai import Agent, RunContext, Tool
@@ -280,6 +281,27 @@ def test_a_store_that_cannot_be_made(
     chat = Chat(api.model(tmp_path))
     chat.ask("Hi")
     assert len(sessions) == 0
+    assert not list((tmp_path / "config" / "projects").rglob("*.jsonl"))
+
+
+def test_a_run_cancelled_while_its_caller_handles_an_event(
+    api: Recorder, tmp_path: Path, sessions: SessionStore
+) -> None:
+    """An anyio scope cancels every await of the clean-up too. Nothing of the run stays."""
+    chat = Chat(api.model(tmp_path))
+    chat.ask("one")
+    messages = [*chat.messages, ModelRequest([UserPromptPart("two")])]
+
+    async def run() -> None:
+        with anyio.CancelScope() as scope:
+            async with chat.model.request_stream(messages, None, ModelRequestParameters()) as s:
+                async for _ in s:
+                    await anyio.sleep(1)  # the CLI writes its session
+                    scope.cancel()
+
+    asyncio.run(run())
+    assert len(sessions) == len(list(sessions.directory.iterdir())) == 1
+    assert sessions._held == {}
     assert not list((tmp_path / "config" / "projects").rglob("*.jsonl"))
 
 
